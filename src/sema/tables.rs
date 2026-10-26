@@ -1,9 +1,8 @@
 use crate::frontend::ast::{Ast, ItemId};
 use std::collections::HashMap;
 
-use super::{ConstVal, TyArena, ValueSym};
+use super::{ConstVal, FnSig, StructId, TyArena, ValueSym};
 
-/// `sema` 交给下游（lowering）的全部产物：结论表 + 类型与布局；下游还没接上，所以这两个字段暂无读者
 #[allow(dead_code)]
 pub struct Checked {
     pub tables: Tables,
@@ -33,8 +32,9 @@ pub enum Coercion {
     Identity,
     /// `&mut T` → `&T`：同一个指针换成共享引用
     MutToShared,
-    /// `&S`（`&mut S`）→ `&T`（`&mut T`）：沿内置解引用走到 `T` 再借用
-    RefToInner,
+    /// `&S`（`&mut S`）→ `&T`（`&mut T`）：沿内置解引用走到 `T` 再借用。
+    /// `from` 是转换前的源类型，lowering 靠它决定补几层 `Load`。
+    RefToInner { from: TyId },
     /// `!` → 任意：这条路径不产值
     Never,
     /// 点号调用给接收者自动借了一层 `&`（`method-call-expr.md` step 5）；记在接收者身上
@@ -56,6 +56,8 @@ pub struct Tables {
     pub exprs: Vec<ExprInfo>,
     pub const_values: HashMap<ItemId, (ConstVal, TyId)>,
     pub let_tys: Vec<Option<TyId>>,
+    pub fn_sig: HashMap<ItemId, FnSig>,
+    pub value_to_impl: HashMap<ItemId, StructId>,
 }
 
 impl Tables {
@@ -65,6 +67,8 @@ impl Tables {
             exprs: vec![ExprInfo::default(); ast.exprs.len()],
             const_values: HashMap::new(),
             let_tys: vec![None; ast.stmts.len()],
+            fn_sig: HashMap::new(),
+            value_to_impl: HashMap::new(),
         }
     }
 }

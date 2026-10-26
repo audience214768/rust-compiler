@@ -1,12 +1,15 @@
 mod frontend;
 mod sema;
+mod ir;
 
 use frontend::error::{locate, FrontendError};
 use frontend::lexer::{lex_all, normalize};
 use frontend::parser;
 use frontend::Span;
+use ir::{lower, printer};
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::process;
 
 /// `--stage=` 的取值，与 `manifest.json` 的 `stage` 字段同名。
@@ -23,12 +26,15 @@ fn main() {
     let mut path: Option<String> = None;
     let mut stage = String::from("optimization");
     let mut entry = String::from("crate");
+    let mut emit_ll = false;
 
     for arg in &args[1..] {
         if let Some(value) = arg.strip_prefix("--stage=") {
             stage = value.to_string();
         } else if let Some(value) = arg.strip_prefix("--entry=") {
             entry = value.to_string();
+        } else if arg == "--emit-ll" {
+            emit_ll = true;
         } else if arg.starts_with("--") {
             eprintln!("未知选项 {arg}");
             process::exit(2);
@@ -41,12 +47,16 @@ fn main() {
     }
 
     let Some(path) = path else {
-        eprintln!("用法: {} <源文件> [--stage=<阶段>] [--entry=<入口>]", args[0]);
+        eprintln!(
+            "用法: {} <源文件> [--stage=<阶段>] [--entry=<入口>] [--emit-ll]",
+            args[0]
+        );
         eprintln!("  --stage  {}（默认 optimization）", STAGES.join(" | "));
         eprintln!(
             "  --entry  {}（默认 crate；只在 --stage=parse 下有意义）",
             ENTRIES.join(" | ")
         );
+        eprintln!("  --emit-ll  跑到中端为止，把 .ll 打到 stdout（`> out.ll` 即得文件）");
         process::exit(2);
     };
 
@@ -60,11 +70,16 @@ fn main() {
         eprintln!("未知 --entry={entry}；可选 {}", ENTRIES.join(" | "));
         process::exit(2);
     }
+    // `--emit-ll` 要一路跑到中端，与"更早就停"的三个 stage 同时给是自相矛盾的用法。
+    if emit_ll && matches!(stage.as_str(), "lex" | "parse" | "semantic") {
+        eprintln!("--emit-ll 要跑到中端，与 --stage={stage} 冲突");
+        process::exit(2);
+    }
 
     // 递归下降遇到深嵌套会爆栈（"被信号打死" = 判分失败）⇒ 放进大栈线程跑。
     let worker = std::thread::Builder::new()
         .stack_size(STACK_SIZE)
-        .spawn(move || compile(&path, &stage, &entry))
+        .spawn(move || compile(&path, &stage, &entry, emit_ll))
         .expect("无法创建编译线程");
     // panic 是内部错误，别翻译成 exit(1)：那会让负例靠崩溃通过（假绿）。
     if worker.join().is_err() {
@@ -75,8 +90,8 @@ fn main() {
 /// 64 MiB：实测括号嵌套上限从约 3000 层提到约 1.7 万层（`arch.md` §0.5.2）。
 const STACK_SIZE: usize = 64 << 20;
 
-/// 读文件 → 校验 → 归一化 → 按 `--stage=` 分发。跑在大栈线程里。
-fn compile(path: &str, stage: &str, entry: &str) -> ! {
+/// 读文件 → 校验 → 归一化 → 按 `--stage=` 分发（外加旁路的 `--emit-ll`）。跑在大栈线程里。
+fn compile(path: &str, stage: &str, entry: &str, emit_ll: bool) -> ! {
     let raw = match fs::read(path) {
         Ok(b) => b,
         Err(e) => {
@@ -99,6 +114,12 @@ fn compile(path: &str, stage: &str, entry: &str) -> ! {
 
     // CRLF→LF 的单遍归一，必须在 lexer 启动之前（`arch.md` §1.3.1）。
     let src = normalize(&raw);
+
+    // `.ll` 不在 `--stage=` 的取值里：它是中端的旁路产物（`arch.md` §0.5.1）。
+    // 后端还没接上，所以这次编译就止步于中端。
+    if emit_ll {
+        run_emit_ll(path, &src);
+    }
 
     match stage {
         "lex" => dump_tokens(path, &src),
@@ -158,10 +179,33 @@ fn run_semantic(path: &str, src: &[u8]) -> ! {
         Err(e) => report(path, src, &e),
     };
     match sema::check(&ast, src) {
-        // 产物在这里没用上——codegen 接上之后才有人消费它。
+        // 产物在这里丢掉——要消费它的走 `--emit-ll`。
         Ok(_checked) => process::exit(0),
         Err(e) => die(path, src, e.span, e.message(src)),
     }
+}
+
+/// `--emit-ll`：解析 → 语义 → lowering → printer，把 `.ll` 打到 stdout。
+///
+/// 中端的两个入口（`arch.md` §2.1）：`lower::program` 把 `Checked` 按值收走
+/// （`tys` 移进 `Module`），`printer::print` 只读 `Module`。
+fn run_emit_ll(path: &str, src: &[u8]) -> ! {
+    let ast = match parser::parse_crate(src) {
+        Ok(ast) => ast,
+        Err(e) => report(path, src, &e),
+    };
+    let checked = match sema::check(&ast, src) {
+        Ok(checked) => checked,
+        Err(e) => die(path, src, e.span, e.message(src)),
+    };
+    let module = lower::program(&ast, src, checked);
+
+    // `process::exit` 不跑析构 ⇒ 显式 flush，别把末尾留在缓冲里。
+    let text = printer::print(&module);
+    let mut out = io::stdout();
+    out.write_all(text.as_bytes()).ok();
+    out.flush().ok();
+    process::exit(0);
 }
 
 /// 诊断的最终出口：`{path}:{line}:{col}: {消息}` + `exit(1)`。

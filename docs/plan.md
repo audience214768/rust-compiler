@@ -30,15 +30,21 @@
 
 ## 0. 现在做这一步
 
-**当前步：语义阶段已收口**——M1–M4 结账：`semantic` 236 条全绿，§0.4 那份"不改变测试结果"的欠账（P1-10 / P2-1 / P2-8 / P2-9）也逐条收干净，`mod.rs` 头部的 `#![allow(...)]` 已删。**下一步是 §1.4 的 W5–W8（IR 阶段）**：内存里的 IR + `.ll` 打印器。
+**当前步：IR 阶段**——语义收口（M1–M4，`semantic` 236 条全绿）之后动的是中端：`src/ir/`（`lower.rs` + `builtins.rs` + `printer.rs`）与 `main.rs` 的 `--emit-ll` 旁路都在，**printer 已能产出 clang 接受的 `.ll`**（本机 `ir` 60/60，115 组 io 全过）。**现在有的**：IR 数据层（`IrTy`、sret 占 `params[0]`、`linkage`/`var_args`、`ConstKind::Null`、统一的 `start_function` 与 `declare`/`const_*`/`global_str`）、sema 的 `RefToInner { from }`、`lower_value` 出口的转换、内建/derive 的骨架（`HelperKind`、`ensure` 先登记壳再入队、`ty_mangle`、`FnBuilder`；`RuntimeSym` 惰性表，`@__rx_alloc` 连同 `@malloc` 声明已能发）、形参与接收者落 entry 槽、控制流 lowering（`if`/`while`/`loop`/`break`/`continue`/`return`，汇合槽 + `cur: Option<BlockId>` 状态机）、调用 lowering（`lower_call`/`lower_method` 按 `res` 分派；用户函数走 `Callee::Direct` 与 sret，接收者按 `AutoRef` 借址；`Helpers` 挂在 `LowerCtx` 上，`program` 收尾 `drain`）、三个 IO 运行时包装（`@get_i32`/`@print_i32`/`@println_i32`，共享 `@printf`/`@scanf` 与格式串）、`@main` C 入口包装、四类 helper body（clone/eq/push/remove）与 `Helpers::call` 全部分派、聚合 `==`/`!=`。**printer 已闭环**：两趟编号、operand 解析、单遍函数分派（`declare`/`define` 按 `blocks.is_empty()`）、`@memcpy` 按需声明；一元 `-`/`!` 也已发 `Unary`。**中端已闭环**：短路 `&&`/`||` 走独立 CFG（入口槽 + rhs/join 块）；方法接收者按签名类型剥一层 `&` 得 `base`，再逐层 `Load` 停在 pointee == `base`；移位计数（含复合赋值）统一 `and 31`；`eq` 计数槽在入口清零；bool 比较用无符号谓词（LLVM 对有符号 i1 把 `true` 当 -1）。`semantic` 236/236、`ir` 60/60（115 组 io）全绿。入口形状已定：**两趟扫 `ast.root`**——第一趟 `declare_fn` 声明全部函数（建 `Function` + entry 壳 + 形参 `Value`），第二趟 `lower_fn` 降体，最后 `drain` + 给源码 `main` 补 C 入口 `@main`（见 [`arch.md`](arch.md) §2.3.2）。
+
+**评测接口刚换了代**（2026-10-12 合入 `upstream/main` 的 `6922413`）：`config.mk` 从**四条命令变五条**（多一个 `IR`），多出一个独立的 **`ir` stage（60 条）**，`BUILD` 要留 `{runtime}`、`RUN` 要 `-f {output},{runtime}`。⇒ **W5–W8 的验收判据从"clang 收下"变成"clang -O0 收下且 stdout 逐字节相符"**，见 §2.0 / §2.1。
+
+**第一次提交已经跑过**：`BUILD` 挂在参考实现的 riscv32 target 上（§2.2 的 E0463），`config.mk` 已按实测结果重写——参考实现整体删掉，`IR` 接到 `--emit-ll`。⇒ **下一次提交的预期是 `semantic` 236/236，其余三段 0**（中端还没写）；那 236 是本站第一个真实战果，也是"退出码口径在判分机上成立"的验证。
 
 | 门 | 现在 |
 |---|---|
-| `cargo test` | 41 |
+| `cargo test` | 68 |
 | `make lex-test` | **53/53** |
 | `make parse-test` | **442/442** |
 | `make sema-acc` | **69/69** |
 | `make sema-test` | **236/236**（69 正 + 167 负） |
+| 判分机 `semantic` | 待复交（本地同码已 236/236） |
+| 判分机 `ir` / `codegen` / `optimization` | **0**——中端与后端还没写 |
 
 ⚠ **量数前先 `cargo build`**：`make sema-acc` / `make sema-test` 跑的是 `target/debug/my-compiler`，Makefile 里没有 `cargo build` 依赖。
 
@@ -65,7 +71,7 @@
 
 **三条通信纪律**（整个 M1 通用）：
 1. **单点写表**：结论只在 `check_expr` 的**出口**写一次（`typed` 写 `ty_id`，出口顺带写 `coercion`）；各臂只算类型、**返回**给父节点——父节点用返回值，**不读表**。`None` 只为"还没写"存在（`sized_like` 的预填值：裸 `TyId` 没有诚实的预填值，拿真类型预填会把"忘写"伪装成它）；`()` 就是普通的 `Some(unit_ty)`（`TyKind::Unit` 已存在、`intern` 去重，`Never` 同理），**不是 `None`**。
-2. **签名带期望类型**：`check_expr(e, expected: Option<TyId>) -> Result<TyId, SemError>` 在 M1.1 就立起来；位点随各臂落地——"位点上直接可得"的五类在 M1.2–M1.5，"五处穿透"在 M1.6。`check_block -> Result<TyId, SemError>` 同理——**`ast.blocks` 与 `ast.exprs` 是两个 arena，块类型不加表、用返回值传**（lowering 真要按 `BlockId` 查再加一行 `blocks: Vec<Option<TyId>>`，很便宜）。**不造 `TyKind::Unknown` 哨兵**：哨兵会渗进 `layout_of` / `coerce` / `lub`，每个消费方都要记得排除它。
+2. **签名带期望类型**：`check_expr(e, expected: Option<TyId>) -> Result<TyId, SemError>` 在 M1.1 就立起来；位点随各臂落地——"位点上直接可得"的五类在 M1.2–M1.5，"五处穿透"在 M1.6。`check_block(块表达式, expected) -> Result<TyId, SemError>` 同理——**块类型用返回值传、不另建表**（块就是 `ExprKind::Block { stmts }` 表达式，它的表行归 `Tables.exprs`）。**不造 `TyKind::Unknown` 哨兵**：哨兵会渗进 `layout_of` / `coerce` / `lub`，每个消费方都要记得排除它。
 3. **`NotCallable` 是硬查**：`None` / `Const` / `Local` 三种 callee 一律报错（`Const` 与 `Local` 都一定不是可调物——函数当值是 UB，局部量装不了函数），判据集中在 `sig_of` 一处，别在臂里再列一遍。**别写全局 `assert`**（`ast.types` 里有从根不可达的孤儿节点），要断言就限定在"从被检查的 item 可达"的范围。
 
 | 步 | 做什么 | 还差的负例 | 经手 |
@@ -123,7 +129,7 @@
 | 周 | 截止（周日 23:59） | 交付 | **要清的测试点**（判分 oracle） | 权重 |
 |---|---|---|---|---|
 | 4 | 2026-10-11 | AST 验收 | `lexer` 53 + `parser` 442 = **495** | 15% |
-| 8 | 2026-11-08 | IR 验收 | `semantic` **236**（69 正 / 167 负） | 15% |
+| 8 | 2026-11-08 | IR 验收 | `semantic` **236**（69 正 / 167 负）+ `ir` **60**（× 115 组 io） | 15% |
 | 12 | 2026-12-06 | CodeGen 验收 | `codegen` **60** 个程序 × 115 组 io 全对 | 20% |
 | 16 | 2027-01-03 | Optimize 验收 | `optimization` **13** 个 workload × 39 组 io 全对 | 通过测试 35% + 排名 15% |
 
@@ -134,7 +140,7 @@
 ### 1.2 评分模型的策略含义
 
 - **每个阶段都含 Code Review 分，Review 失败 = 该阶段作业未完成** → 可读性、注释、commit 规范是硬性要求（见 §4）。
-- 性能度量是 REIMU 的 **`Total cycles`**；基线、聚合方式与排名公式属 "assessment policy"，规范未给 ❓见 Q6。
+- 性能度量是 REIMU 的 **`Total cycles`**；基线、聚合方式与排名公式规范未给，但**评测机公布了**——见 §2.0（Q6 已答）。
 - 考试不直接给分，但通过 Code Review 影响成绩 → 每阶段考点跟着课程进度复习。
 - **自己写前端对 Code Review 与 W4 考试都是加分项**（考试就考词法/语法原理）。
 - **LLVM IR 强制带来的最大红利**：从 W5 起就能用 clang 跑**端到端**测试，**不必等自写后端**（闭环已通，§2.2）。
@@ -144,7 +150,7 @@
 前端已就位，`lexer` 53/53 + `parser` 442/442 + `semantic` 236/236 全达标，**W4 当天只需现场复现**（方案与坑见 [`arch.md`](arch.md) §1、[`arch-phase1.md`](arch-phase1.md)）。现场按这个顺序跑（**先 `cargo build`**——Makefile 不替你 build，跑的是 `target/debug/my-compiler`）：
 
 ```
-cargo build && cargo test        # 41 个单元测试
+cargo build && cargo test        # 68 个单元测试
 make lex-test                    # 53/53
 make parse-test                  # 442/442
 make sema-acc                    # 69/69，只跑正例
@@ -160,11 +166,11 @@ W4 前只剩：
 
 ### 1.4 W5–W8 · IR 阶段（ddl 11/8）
 
-- [ ] 在内存里建 LLVM 形状的 IR + `.ll` 文本打印器（形态见 [`arch.md`](arch.md) §2）。**clang 验证闭环已通**（`make ll-run`），剩下的只是**让 printer 产出 `.ll`**（`--emit-ll`，形状见 [`arch.md`](arch.md) §2.3.5）
-- [ ] AST → IR lowering：局部变量、控制流、函数调用、数组、struct 布局、`Box`/`Vec` 内建、引用与解引用
+- [x] 在内存里建 LLVM 形状的 IR + `.ll` 文本打印器（形态见 [`arch.md`](arch.md) §2）。**printer 已产出 `.ll`**（`--emit-ll`，clang 接受；本机 `ir` 60/60，形状见 [`arch.md`](arch.md) §2.3.5）
+- [x] AST → IR lowering：局部变量、控制流、函数调用、数组、struct 布局、`Box`/`Vec` 内建、引用与解引用
 - [ ] **mem2reg**（alloca → SSA + phi）：低代码量、收益极高，且是后续优化的前置
 - [ ] 验收材料
-- **可交付判据**：① `semantic` **236/236**；② 能在**没有自写后端**的情况下，用 clang 编译自己的 `.ll` 跑通一批测试。
+- **可交付判据**：① `semantic` **236/236**；② **`ir` 60/60**——在没有自写后端的情况下，60 份 `.ll` 全被 **clang -O0** 收下，且 115 组 io 的 stdout 逐字节相符（`make test STAGE=ir CLANG=/opt/homebrew/opt/llvm/bin/clang`）。
 
 ### 1.5 W9–W12 · CodeGen（ddl 12/6，正确性优先，不看性能）
 
@@ -196,6 +202,15 @@ W4 前只剩：
 
 ## 2. 参考（判分口径与工具）
 
+### 2.0 在线评测机（<https://rxoj.site>）
+
+**提交单位是「公开 Git 仓库 + 一个 ref（分支 / 标签 / commit）」**，不是上传文件——`origin` (`audience214768/rust-compiler`) 已经公开，判分机 clone 后 resolve 成具体的 `commit_sha` ⇒ **只认推上去的提交**，本地未 push 的改动等于不存在。运行日志（`build_log` + 逐用例 verdict / message / log / cycles）在网页上看，迭代闭环就在那儿。
+
+- **离线构建**：Rust 1.95；判分机先按语言检测依赖清单（根目录的 `Cargo.toml` + `Cargo.lock`，我们已在位、且无外部依赖）跑 `cargo fetch --locked`，之后 `CARGO_NET_OFFLINE=true` 跑 `BUILD`。清单不在根目录时用 `.rx-oj.toml` 指路，我们不需要。
+- **四个 suite**：Semantic / LLVM IR / Code generation / Optimization，**选一个等于跑它前面所有 stage**（选 Optimization 就是 236 + 60 + 60 + 13 全跑）。
+- **计分只认 `optimization`**：`score = 该用例 Rust 基线 cycle ÷ 我们的 cycle` 的**几何平均**，cycle 按该用例**所有 io 求和**；基线取 Rust `-O0/1/2/3/s/z` 里**正确且最低**的那个。**1.0 = 打平 Rust，>1.0 = 超过**。计分取"当前 catalog 上最好的一次**四个 suite 全过**的 optimization run"，voided 除外；catalog 版本一变要重交。
+- **判分机没有 `lexer` / `parser` 两个 stage**（catalog 只有上面四类）⇒ W4 那 495 条是**课程验收**用的，与本站无关。
+
 ### 2.1 测试点接入（判分口径与 driver 契约）
 
 仓库已作为**子模块**接入 [`tests/official/`](../tests/official/)（pin `c1e8196`）；官方运行器（`Makefile` + `config.mk` + `scripts/test.py`）随模板提供。
@@ -205,8 +220,21 @@ W4 前只剩：
 | `lexer` | 53 | 30 / 23 | 能否分词；负例 = 词法错误 |
 | `parser` | 442 | 365 / 77 | 能否解析；负例 = 语法错误。**80% 是语法碎片，靠 `metadata.entry` 指定入口** |
 | `semantic` | 236 | 69 / **167** | 语义检查是否正确。**负例占七成，是全项目最大的负例库** |
+| `ir` | 60 | 60 / 0 | 与 `codegen` **同一批源文件、同一批 io**，只是走 `IR` 命令 → **clang -O0** → RUN。见下 |
 | `codegen` | 60 | 60 / 0 | 全 accept + **115 组 io**：编译成汇编跑 REIMU，stdout 逐字节比对 |
 | `optimization` | 13 | 13 / 0 | 同上，**39 组 io**（每个 workload 三组：`.small` / `.large` / `.large-variant`） |
+
+**两条官方口径（`scripts/test.py` 的代码，不是文档措辞）**：
+
+1. **`ir` 不是独立的语料**：`test.py:220` 对每个 `stage == "codegen"` 的 manifest 条目**额外造一条 `ir` 用例**，源文件与 `io` 完全相同 ⇒ 60 与 60 必然同源，**不存在"只过 ir 不过 codegen"的写法**。跑 `codegen` 的每一条，实际要过**两遍**：`IR`→clang→RUN 一遍，`CODEGEN`→RUN 一遍。
+2. **`ir` 的验收 = 我们的 `.ll` 被 clang -O0 收下，且跑出的 stdout 逐字节相符**（`test.py:314-328`）：
+
+   ```
+   clang -S -x ir {output} -o program.s --target=riscv32-unknown-none-elf \
+         -march=rv32im -mabi=ilp32 -O0 -mllvm -riscv-no-aliases
+   ```
+
+   ⇒ **没有优化器兜底**：`-O0` 意味着 alloca/load/store 原样落地也能过，但 IR 本身必须**自洽**（类型对、支配关系对、符号可解析）。catalog 上 `ir` 60 + `codegen` 60 + `semantic` 236 + `optimization` 13 = **369**，与本地 `tests/official/` 的**条数完全一致**（已核对；逐条内容未比对）。
 
 **判定口径**（`manifest.schema.json` + `README-ZH.md`，判分的原文依据）：
 
@@ -232,16 +260,34 @@ W4 前只剩：
 
 ### 2.2 环境与工具链
 
-**评测接口 = `config.mk` 里的四条命令**（`Makefile` 只负责把它们 export 给 `scripts/test.py`）：
+**评测接口 = `config.mk` 里的五条命令**（`Makefile` 只负责把它们 export 给 `scripts/test.py`）：
 
 | 命令 | 作用 | 硬契约 |
 |---|---|---|
-| `BUILD` | 跑测试前构建一次编译器，可为空 | 退出码 0 |
+| `BUILD` | 跑测试前构建一次编译器，可为空。**必须把 `{runtime}` 留成一个普通文件（≤8 MiB），可空** | 退出码 0 |
 | `SEMANTIC` | 对 `{source}` 做语义检查 | **退出码 0 = 接受，1 = 拒绝** |
+| `IR` | 把 LLVM IR 写进 `{output}`（`.ll`）；**运行器自己调 clang 把它编成汇编再 `RUN`** | 退出码 0 |
 | `CODEGEN` | 编译 `{source}`，**RV32IM 汇编写到 `{output}`** | 退出码 0 |
-| `RUN` | 跑 `{output}`；`{stdout}` 收程序输出，`{profile}` 收 cycle | — |
+| `RUN` | 跑 `{output}`（与 `{runtime}` **一起**喂给模拟器）；`{stdout}` 收程序输出，`{profile}` 收 cycle | — |
 
-**替换进度**：`SEMANTIC` 已换成自己的，`BUILD` 相应串联两个 crate；`CODEGEN` / `RUN` 仍用**参考实现**（模板默认拿 `rustc` 当参考实现，所以接入当天就有全绿基线，还能拿到每条用例的参考 cycle 数——既是靶子也是差分 oracle）。
+**`{runtime}` 是 `BUILD` 与 `RUN` 之间的一条传递通道**：`BUILD` 时写进去的字节，会在每条用例的**每次执行前**原样铺回 `{output}` 旁边，`RUN` 通过 `-f {output},{runtime}` 把两份汇编一起喂给 REIMU。⇒ **内建 I/O 与 `__rx_alloc` 有两条路**：① 全塞进 `{runtime}`（我们的 `.ll` / `.s` 只 `declare`）；② **自足**——定义直接发在程序里，`{runtime}` 留**空文件**。README 明文允许空的运行时（"若运行时已内嵌在生成的程序中，可保留空文件"），我们选 ②（**Q20 就此结案**）。
+
+⚠ 两个编译期事实：`.ll` / `.s` 的生成阶段**看不到 `{runtime}` 的内容**（那时它是空的），所以符号必须靠 `declare` 或自足定义；`clang` 只作用于 `IR` 一路的产物，`CODEGEN` 的汇编**直接**喂 RUN。
+
+**参考实现在判分机上活不下来（2026-10-12 实测，不是推测）**。模板的 `BUILD` 会为 `crates/rx` 编 `--target riscv32im-unknown-none-elf`，判分机上第一件事就炸：
+
+```
+error[E0463]: can't find crate for `core`
+  = note: the `riscv32im-unknown-none-elf` target may not be installed
+```
+
+判分机的 Rust 依赖准备**只做 `cargo fetch`**（拉 crates.io 的包），**不做 `rustup target add`**，而 BUILD 期间断网 ⇒ **这个缺口补不上**。连带三个后果：
+
+1. `BUILD` 里那半条必须删（**BUILD 非 0 退出 = 四个 suite 全记 0**）；`config.mk` 里的 `REFERENCE_RUSTC` 随之成为死配置，已删。
+2. 模板那套"接入当天就有全绿基线"的路径**在本站不存在**——`IR` / `CODEGEN` 除了我们自己的编译器，没有别的可填。
+3. 参考 cycle 数拿不到了，但那本来就不必要：**基线由判分机自己算**（§2.0 的 Rust 六档最低值）。
+
+现状态：`SEMANTIC` 是自己的（236/236），`IR` 已闭环（本机 60/60，115 组 io），`CODEGEN` 是占位（`--stage=codegen` 退 1）；`RUN` 仍是模板的 `xmake run -P vendor/REIMU reimu`。
 
 ⚠ **`BUILD` 前半条（编 `crates/rx`）不能省**：`CODEGEN` 还在用参考实现，而 `librx.rlib` **只有 `BUILD` 会产出**——去掉它，`cargo clean` / 新克隆 / CI 上会整批 codegen 挂掉，而且**当场看不出来**。
 
@@ -291,15 +337,18 @@ W4 前只剩：
 
 ### 3.1 待确认（✅ = 测试点已答掉，不必再问）
 
-> **已答且不再被别的文档按编号引用的 12 条（Q1–Q5 / Q7–Q9 / Q12 / Q13 / Q16 / Q19）原文搬去了 [`arch-phase1.md`](arch-phase1.md) §A**，编号不变。本节只留**还开着的**与**被 [`arch.md`](arch.md) / [`spec-mapping.md`](spec-mapping.md) 按编号引用的**（Q10 / Q11）。
+> **已答且不再被别的文档按编号引用的 12 条（Q1–Q5 / Q7–Q9 / Q12 / Q13 / Q16 / Q19）原文搬去了 [`arch-phase1.md`](arch-phase1.md) §A**，编号不变。
+> **✅ 已结案的留在下表**（Q6 / Q10 / Q11 / Q20 仍被别处按编号引用，改结论时回查这里）；**还开着的只有 Q14 / Q15 / 验收**。
+> ⚠ 收敛得比预期快是**正常现象**：这些问题原本是"官方没说"，而**语料与评测机本身就是官方**——能拿它们回答的，一律不必再问助教。
 
 | # | 问题 | 状态 / 影响 |
 |---|---|---|
-| **Q6** | `backend.md` 说 "No specific optimization is mandatory"，`tasks.md` 说六项必做优化"作为通过测试的点出现"——以哪个为准？排名公式与基线是什么？ | ⚠ **半答，且反直觉**：**测试点里没有任何时间/体积阈值**（翻遍 98 个 manifest 只有 "timeout = 失败"）⇒ `optimization` 考的是**规模下的输出正确性**，不是速度。**六项必做优化以 [`tasks.md`](tasks.md) 为准**；排名公式与基线**仍未知，必问** |
+| **Q6** | `backend.md` 说 "No specific optimization is mandatory"，`tasks.md` 说六项必做优化"作为通过测试的点出现"——以哪个为准？排名公式与基线是什么？ | ✅ **评测机已公布公式**（[§2.0](#20-在线评测机httpsrxojsite)）：几何平均 × 逐用例 `基线 cycle ÷ 我们的 cycle`，基线 = Rust `-O0/1/2/3/s/z` 里正确且最低的 total。`tasks.md` 那六项**不是**"过测试的闸门"（测试点里也没有任何时间/体积阈值，只有 "timeout = 失败"）⇒ 它们的意义是**把分数从 1.0 往上推**，所以**依据仍是 [`tasks.md`](tasks.md)** |
 | **Q10** | 规范自相矛盾：`grammar.md` 的上下文标点表只列 4 个（`&&` `>>` `>=` `>>=`），但 `operator-expr.md:108` 明说 `<<` 的前导 `<` 也要进泛型实参解析 | ✅ **测试点已把架吵完**：`parser/reject/cast-angle-bracket-precedence-*.rx` 两条负例只有"必须切 5 个"这个读法成立 ⇒ **按 5 个实现，不用再问**，但值得在周报里提一句（规范的表格漏了一行） |
 | **Q11** | 块形式到底能不能当块尾？（`block-expr.md` 的 `Statements` 产生式与同文件例子/散文矛盾） | ✅ **语料已答，不必问**：正例 `semantic/blocks-if-and-never/acc-both-parser-representations-of-tails-and-return-as-never.rx` 直接要求**能**；反方向负例钉住"非末尾无分号的块形式必须 `()`"。⇒ 规范书的 `Statements` 产生式是唯一错点（Rust Reference 同处有条 Note 消歧，课程规范没抄）⇒ 规则表见 [`spec-mapping.md`](spec-mapping.md) §2.9 |
-| **Q14** | 官方运行器怎么调 driver？`--stage=` / `--entry=` 的**拼写**有没有约定？ | 暂定 `--stage=<lex\|parse\|semantic\|codegen\|optimization>` + `--entry=<crate\|expression\|typeRef\|item\|letStatement>`。**拼写是我们自己定的**，值得问一次——改起来的成本只有 driver 里一个 `match` |
+| **Q14** | 官方运行器怎么调 driver？`--stage=` / `--entry=` 的**拼写**有没有约定？ | ✅ **已答：根本没有"官方怎么调 driver"这回事**——运行器只执行 `config.mk` 里那五条**shell 命令**，driver 的 CLI 形状完全是我们的自由。`--stage=<lex\|parse\|semantic\|codegen\|optimization>` + `--entry=<crate\|expression\|typeRef\|item\|letStatement>` 就这么定了，**不必再问**。⚠ 真正要守的是**退出码**（0 接受 / 1 拒绝），以及 `--stage=ir` 不在取值里——`ir` 走的是 `--emit-ll` 旁路 |
 | **Q15** | `parser` 的 442 条里 323 条是语法碎片，碎片入口的成功判据是不是"**解析完且吃满输入**"？ | 暂定：五个入口**一律要求消费到 `Eof`**，尾部有剩即语法错误。证据：`entry=crate` 的 `foo` 与 `entry=expression` 的 `f<X>()` 都只能靠"吃满输入 + 既有边界规则"拒掉 |
+| **Q20** | 交付时官方运行器喂给 REIMU 的**文件表**是什么？ | ✅ **已答**：文件表就是 `-f {output},{runtime}`，`{runtime}` **是我们 `BUILD` 自己写出去的**（模板默认 `: > {runtime}` 留空）⇒ 不存在别人塞 `runtime.s` 的可能，**自足决策（决策 10）被证实安全**。选型与两条路的取舍见 §2.2 |
 | **验收** | W4 的「**验收材料**」要交什么？ | ⚠ **至今没人定义过**（§1.3 的待办）——按 §4.1 的周报 / 答疑去问，别拖到 10/11 当周 |
 
 **已决定、不再追问的两条（Q17 / Q18）**：**已被语料钉住的部分照钉住的做法实现**（`if break {}` = `if (break) {}`、`{p}.x = 10;` 是一条赋值语句）；**没被钉住的部分语料零命中 ⇒ 不影响分数**，维持与 `.g4` 一致的做法。以后遇到同类"规范书没写"的形状，一律：**先数语料命中数**。
@@ -310,10 +359,14 @@ W4 前只剩：
 
 | 难点 | 说明 | 何时必须解决 |
 |---|---|---|
-| **LLVM IR 是强制项** | W8 交付的 IR 要能被 Clang/LLVM 22 接受。✅ **闭环已通**（`make ll-run`）⇒ **只剩让 printer 产出 `.ll`**（形状见 [`arch.md`](arch.md) §2.3.5） | W5 |
+| **LLVM IR 是强制项** | W8 交付的 IR 要能被 Clang/LLVM 22 接受，**且是独立的一个 stage（60 条，非 0 分项）**。✅ 闭环已通（`make ll-run`）⇒ **printer 已产出 `.ll`**（本机 `ir` 60/60，形状见 [`arch.md`](arch.md) §2.3.5）。⚠ 判分用 **`-O0`**，没有优化器替我们兜底 | W5 |
+| **lowering 开工的硬前置**（两块，都是小口子但挡在最前面） | **① sema 的口子已全部落完**（`fn_sig` / `value_to_impl` 随 `Checked` 交出去、`StructDef.name` 由 2a 造壳时填、`struct_def` / `kind_of` / `is_scalar` / **免 `Result`** 的 `size_of`·`align_of` 四个只读访问器、`src` 进 `program(ast, src, ck)`）、LLVM 类型那一笔已定（2026-10-13）：**IR 自有一套机器类型 `IrTy`**，值 / 常量 / 全局 / 签名填它，`TyKind` 一个变体没动、`TyArena` 从 lowering 起只读（[`arch.md`](arch.md) §2.2.1 末尾、[`arch-phase2.md`](arch-phase2.md) #63）。**② `src/ir/mod.rs` 的缺口**：**还缺**——`InstKind` 没有 `Phi`（mem2reg）、`Nop`（墓碑）、`Module` 没有 `triple` / `data_layout`（挡 printer）、没有 `verify()`；**已补**——七个 id 的 derive、`Global` / `Const` / `Linkage`、`Function` 的 `linkage` 与 `var_args`（`internal` 与 `printf` 的 `...`）、`ConstKind::Null`、`InstKind` 的 `Alloca` / `Gep` / `Cmp` / `Zext` / `Call` / `Callee` / `Memcpy`（聚合形参复制 / 赋值 / `clone`）、整套 `IrTy`。**下面这些对不上，写 lowering 之前先拿定主意**：① `InstKind` 的三个拼写是 `Binary` / `Unary` / `Cmp`，[`arch.md`](arch.md) §2.2.2 写的是 `Bin` / `Un` / `Icmp`（`Icmp` 与 LLVM 同名；**要么改代码要么改文档**）；② **arena 粒度**：现在是**模块级**的 `blocks` / `values` / `insts`，文档写的是"每函数一份 + `Function.use_def`"——**建议按文档改成每函数一份**（mem2reg / DCE / 寄存器分配全是"一次一个函数"，模块级 arena 逼着每个 pass 自带一张 `BlockId → Function` 的反查表，还得在 verifier 里额外查"值没串函数"；顺带一条：改成每函数一份之后，`ValueKind::Param` 里的 `func` 字段就冗余了——它现在唯一的作用就是补偿这个跨函数的 `ValueId`）；③ ✅ **sret 已进 `params[0]`**：`start_function` 统一压入 sret 的 `Param` 并顺移其余下标，`begin_fn` 转调它；entry 壳也由它一并建好，`lower_func` 复用而不另开（不然 `blocks[0]` 是没人进得去的孤儿块）。测试 `sret_is_param_zero` 与 `builtins::ensure_registers_the_shell_before_its_body` 钉着；④ ✅ **三个入口已拆**（`lower_place` / `lower_value` / `lower_into`，加两边共用的 `lower_agg_at`；`Lit` / `Unit` / `Path` / `Paren` / `Neg`·`Not` / `Binary` / `Cast` / `Ref` 已实现，其余变体仍是 `todo!()`；`lower_base` 的 `Load` 结果类型、`If` 的 else 分支两处笔误已修）；那句 `let` 的 `Alloca` 也一并落到 **entry**（`temp_slot` 走 `entry()`）——原先发在 `cur_block` 上，循环体里的 `let` 会每轮重开一次栈、mem2reg 也提升不了。**顺带修掉一处 sema 的顺序 bug**：`check_layouts` 原先排在 `check_fn_sigs` / `check_crate` 之前，而函数体里的 `&T` / `[T; N]` 是后两趟才第一次 `intern` 的 ⇒ 那些 `TyId` 的 `layouts` 永远是 `None`、`size_of` 的 `expect` 当场炸（`let r = &x;` 就够）；这一趟已挪到 `run()` 末尾（[`arch.md`](arch.md) §2.3.1 第 5 步）。⑤ **字面量的值：已落**（[`arch.md`](arch.md) §2.2.1 模板 2、[`arch-phase2.md`](arch-phase2.md) #68：**parser 算、存 AST 节点，sema 只定类型**）——算值的循环提到 `lexer.rs` 成为 `parse_int_digits`，`Lit::Int` / `ConstValueKind::Int` 各加 `value: i64`，parser 三处调用点当场算，`sema::eval_int_literal` 退化成 `lit_ty(suffix, expected)`，`ir/lower.rs` 里抄的那份已删。⚠ 留着的尾巴：`digits` 这一格现在**没有读者**（值已算出、后缀另存），要不要删由你定；`i32/u32/isize/usize` 这四个后缀名的清单仍在 `lexer.rs:64`（判后缀）、`sema/mod.rs:919`（后缀 → `TyKind`）、`sema/mod.rs:527`（`declare_protected_names` 播种原语类型）各一份，可提成一张表让后两处共用（`bool` 只在播种那份里，需要按"是不是整数"过滤）（零尺寸形参 `fn f(x: ())` **不是缺口**：`()` 只在结果位置合法、形参位是 UB ⇒ 不进任何测试，`begin_fn` 不必为它做什么。见 [`spec-mapping.md`](spec-mapping.md) §4。）**一处已消**：`begin_block` 曾恒返回 `BlockId(0)`，现在的 `len() - 1` 已对 | W5 一开始 |
+| **内建与 derive 的 lowering**（`Box` / `Vec` 的正例全走这条） | **架构已定**（[`arch.md`](arch.md) §2.3.2 六、[`arch-phase2.md`](arch-phase2.md) #69–#73）：十种 `Builtin` 的分派、`@__rx.__h.<kind>.<mangle>` helper 符号族、四个 helper 的 ABI 与算法（clone 分 `Box` / 非 `Box` 两种签名）、四个运行时包装的体、`@main` 包装、惰性工作队列都写明；骨架在 `src/ir/builtins.rs`。**已落**：`@__rx_alloc`、三个 IO 运行时包装、`@main` 收尾、`ArrayLen`、`ContainerNew(Vec)` 与 `ContainerNew(Box)`、四类 helper body 与分派（clone/eq/push/remove）、聚合 `==`/`!=`、调用分派（`lower_call` / `lower_method`、`Callee::Direct` + sret）与 `program` 的 `drain`。**Vec 下标已接**（`lower_place` 的数组 / `Vec` 两支）。`src/ir/` 的验收用例已全部解 ignore 并通过。⚠ `heap.md` 钉死了 `remove` 保序、越界不算（UB、不查）与"容量不可观测"⇒ 增长策略（`cap * 2`）随我们 | W5–W8 |
+| **判分机上跑不了 `RUN` 就全盘皆输** | ✅ ① 已探明：**判分机没有 `riscv32im-unknown-none-elf`** ⇒ 参考实现不可用（§2.2）。❓ ②③ 仍未知：`vendor/REIMU` 会不会随子模块一起 clone、`xmake` 在不在（判分机 About 页只列了 Rust / GCC / antlr4 这些**语言工具链**，**没提 REIMU 或 xmake**）。**这两条现在不挡路**——要走到 `RUN` 得先有能过 clang 的 `.ll`，那是 W5–W8 之后的事；按 §4.1 的周报邮件问一次即可。**真不行时的退路**：把 REIMU 源码或预编译二进制 vendor 进仓库（自足，不依赖判分机预装） | W5 问，W12 前必须落实 |
 | **267 个负例才是真分母** | `lexer` 23 + `parser` 77 + `semantic` **167**。正例靠"能解析"就能过，负例必须**真的检查**——而且**崩/超时/被信号打死统统算失败** | 全程 |
 | **167 个 semantic 负例集中在少数几条规则上** | 最大的五个目录合计 **58 条**：`namespace-errors` 15 · `vec-index-mutability` 14 · `invalid-impls-and-generics` 11 · `copy-clone-and-equality` 9 · `constant-errors` 9——**这几条规则写不完，W8 就打不满** | W5–W8 |
-| **五个解析入口的官方调用方式未知** | 碎片靠 `metadata.entry` 指定入口，但**官方运行器怎么把 entry 传给 driver 是猜的**（Q14）。猜错的代价：442 条里 323 条判不了。**风险已关到最小**：拼写自定但集中在 driver 一个 `match` 里 | 随 Q14 确认 |
+| **发散判断的两处窄口** | ① `let` 初值 / 赋值右值发散时不向上传播（`check_stmt` 的 `Let` 与 `Assign` 恒返回 `()`）⇒ `fn f() -> i32 { let x = return 1; }` 会被误拒；官方语料零命中。修法：`check_expr` 旁记一个独立的 `diverges` 位（rustc 的 `Diverges` 同形），`Let` / `Assign` 按它传播；只看 `ty_id == Never` 不够，因为 `expected` 的 coercion 会把 `Never` 改成目标类型。② 值位置直接出现发散表达式（`g(return 1)`、`x = return 1`）时 lowering 的 `.expect("……有值")` 会 panic。 | 有对应测试点或做健壮性清理时 |
+| ~~五个解析入口的官方调用方式未知~~ | **已消**（Q14）：运行器只执行 `config.mk` 的 shell 命令，`--entry=` 的拼写由我们自己定，`scripts/stage_test.py` 直接传 | ✅ 已关 |
 | **`use rx::core::*;` 一行不落地** | 每份程序都有这行，但 `use` **解析后整体丢弃**（规范明文 + 测试点印证）⇒ 内建 `get_i32` 等**必须按名字直接认**，不能指望导入绑定 | W5–W8 |
 | **图着色寄存器分配 + 溢出处理** | 优化阶段最重的一块；先用线性扫描兜底正确性 | W13–W16 |
 | **支配树 / 支配边界** | mem2reg 算 phi 插入点的前置，也是循环优化的基础 | W5–W8 |

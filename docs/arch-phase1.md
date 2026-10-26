@@ -127,7 +127,7 @@ fn b() {}
 副产物是 **item 的各支自己吃开头关键字**（否则 `Pound` 那一支没法「先吃属性再进 `parse_struct`」），
 所以 `parse_function` 开头有一句 `expect(Fn)`。
 
-**为什么每个 arena 一个 id 类型、而不是全用 `usize`**：光 `ExprKind` 一张表里，每个变体的直接字段（含 `Vec<_>` / `Option<_>` 里的）加起来就有 **33 处** id 类型。裸 `usize` 时「把 `BlockId` 传给要 `ExprId` 的地方」能编译通过，然后从错误的 arena 取节点；typed id 把它变成编译错误（`expected ExprId, found BlockId`），顺带让字段自己说出指向哪个 arena。它防的是**手滑**，不防「两个不同 `Ast` 的 id 混用」。
+**为什么每个 arena 一个 id 类型、而不是全用 `usize`**：光 `ExprKind` 一张表里，每个变体的直接字段（含 `Vec<_>` / `Option<_>` 里的）加起来就有 **33 处** id 类型。裸 `usize` 时「把 `StmtId` 传给要 `ExprId` 的地方」能编译通过，然后从错误的 arena 取节点；typed id 把它变成编译错误（`expected ExprId, found StmtId`），顺带让字段自己说出指向哪个 arena。它防的是**手滑**，不防「两个不同 `Ast` 的 id 混用」。
 
 **为什么是 7 个具体 newtype、而不是一个泛型 `Id<T>` + 7 个别名**：泛型参数**一次都没被用到**——全项目没有一处泛型地处理 id 的代码，所以那套机器（`PhantomData` + 手写 `Copy`/`Clone` impl）是白付的。具体 newtype 反而更短，`#[derive(Copy, Clone)]` 直接可用（泛型版**不行**：derive 会生成 `impl<T: Copy> Copy`，而 `Expr` 含 `Vec` 不是 `Copy` ⇒ `Id<Expr>` 就不是 `Copy`），`id.0` 也能直接当索引、省掉访问器。代价是失去了「泛型地处理 id」的能力——目前没有任何地方需要它。
 
@@ -197,7 +197,7 @@ pub enum ExprKind {
 
 三者分工：A 管「必须用句柄」（id 或 `Box`，选 id 就进了池子），C 管「必须有全局编号」，D 管「本体不该住在枚举里」。
 
-⚠ **`Block`→`Stmt`→`Expr`→`Block` 这个环不使 A 在 `Block` 上成立**——打断它的是 `StmtKind::Expr` 里的 `ExprId`，不是 `BlockId`。同理 `Item` 的环被 `Vec<ItemId>` 打断。文档早先的版本把这两个环记成「A ✓」并据此推出 arena，那是把「整张类型图不能无限大」（全局性质，判据 A 真正管的事）读成了「这个类目需要自己的 id」（局部性质）——后者只有 C / D 能给。
+⚠ **`Block`→`Stmt`→`Expr`→`Block` 这个环不使 A 在 `Block` 上成立**——打断它的是 `StmtKind::Expr` 里的 `ExprId`，不是块自己的 id。（2026-10-09 起块内联进 `ExprKind::Block`、`BlockId` 已删，本段只作判据 A 的演算示例——见 [`arch-phase2.md`](arch-phase2.md) #55。）同理 `Item` 的环被 `Vec<ItemId>` 打断。文档早先的版本把这两个环记成「A ✓」并据此推出 arena，那是把「整张类型图不能无限大」（全局性质，判据 A 真正管的事）读成了「这个类目需要自己的 id」（局部性质）——后者只有 C / D 能给。
 
 **`Item` 那条要解释一下**：`Item` 进 arena 靠 C，而 C 成立**完全取决于 `impl` 的关联项怎么存**。关联项存成 `ItemId`（本实现的选择）时，`item_sig` 一套 id 空间就能同时覆盖顶层项与全部 impl 的关联项；若内联成 `Vec<AssocItem>`（另一个类型），`item_sig` 就被切成两半、环也断了，`ItemId` 与 `item_sig` 侧表一起消失。选择后者就要重写这一行。
 
@@ -362,7 +362,7 @@ parse_function                 解析 fn main() { ... }
 
 规范允许 `else` 后跟另一个 `if`（`else if` 链）。若字段是 `Option<BlockId>`，`else if c {1} else {2}` 只能表达成"一个块，块里有一条 `if` 语句"，两处坏掉：AST 凭空多一层块、与源码形状对不上；**更致命的是**内层 `if` 变成**语句**，按块尾规则其值必须兼容 `()` ⇒ `else if c { 1 } else { 2 }` 这个合法的 `i32` 表达式会被语义分析拒掉。
 
-用 `Option<ExprId>` 则完全同构：`else` 后调**同一个**「解析块形式原子」的函数。`then_block` 依然是 `BlockId`（规范要求 then 必须是块），这个不对称是**忠实于规范**的。
+用 `Option<ExprId>` 则完全同构：`else` 后调**同一个**「解析块形式原子」的函数。`then_block` 依然是 `BlockId`（规范要求 then 必须是块），这个不对称是**忠实于规范**的。（2026-10-09：块内联进 `ExprKind::Block`、`BlockId` 删除，`then` 也成了表达式节点、字段更名 `then_branch`，不对称随之消失——见 [`arch-phase2.md`](arch-phase2.md) #55。）
 
 #### 1.5.5 五个解析入口（完整）
 
@@ -453,13 +453,13 @@ parse_stmt → parse_expr_stmt：表达式语句一律按 Restrictions::STATEMEN
     │   │       爬升循环：peek_infix(LBrace) 无 → 返回 e0   ← 条件到此为止，span 只覆盖 flag
     │   ├ parse_block()  then：吃 LBrace，见 IntLiteral(1) → e1
     │   │       吃 ; ？ cur = RBrace → 否 ⇒ 收工，push 一条 StmtKind::Expr{e1, semi:false} ⇒ s0  ← 块尾是**派生**的
-    │   │       吃 RBrace ⇒ b0 = Block{ stmts:[s0] }
-    │   ├ cur = Else → bump()；调**同一个**"解析块形式原子"再来一次 ⇒ b1
-    │   │       包成 ExprKind::Block(b1) ⇒ e3        （`else if` 只是这里再走进 If 那一支）
-    │   └ 造 ExprKind::If{ cond:e0, then_block:b0, else_branch:Some(e3) } ⇒ e4
+    │   │       吃 RBrace ⇒ 造 ExprKind::Block{ stmts:[s0] } ⇒ e2   ← 块就是表达式
+    │   ├ cur = Else → bump()；at(If)？否 ⇒ parse_block() 再来一次 ⇒ ExprKind::Block{ stmts:[s1] } ⇒ e4
+    │   │       （`else if` 是这里 at(If) 为真、递归 parse_if 那一支）
+    │   └ 造 ExprKind::If{ cond:e0, then_branch:e2, else_branch:Some(e4) } ⇒ e5
     ├ 后缀循环：cur = RBrace → 一个都不吃，lhs 仍是块形式
     └ r.prefer_stmt 且 lhs 仍是块形式 ⇒ 就地收工，**不进爬升循环**    ← 语句边界规则 ①
- ⇒ 这一支返回 (e4, true)：`;` 没吃到 + 块形式 ⇒ 合法（`semi:false`），循环继续找下一条语句
+ ⇒ 这一支返回 (e5, true)：`;` 没吃到 + 块形式 ⇒ 合法（`semi:false`），循环继续找下一条语句
 ```
 
 条件那一支没有"存/恢复 `no_struct_literal`"这一步：限制是**按值传进 `parse_expr_bp` 的参数**（§1.5.3），`CONDITION` 传下去就完事，出来自然回到调用方的 `r`，**没有"忘了恢复"这条 bug 可犯**。
@@ -468,17 +468,17 @@ parse_stmt → parse_expr_stmt：表达式语句一律按 Restrictions::STATEMEN
 
 ```
 stmts:  [ s0 = StmtKind::Expr{ expr:e1, semi:false }   ← then 里那条
-          s1 = StmtKind::Expr{ expr:e2, semi:false }   ← else 块里那条
-          s2 = StmtKind::Expr{ expr:e4, semi:false } ] ← 外层包着 if 的那条
+          s1 = StmtKind::Expr{ expr:e3, semi:false }   ← else 块里那条
+          s2 = StmtKind::Expr{ expr:e5, semi:false } ] ← 外层包着 if 的那条
 exprs:  [ e0 = ExprKind::Path(flag)
-          e1 = ExprKind::Lit(1)   e2 = ExprKind::Lit(2)
-          e3 = ExprKind::Block(b1)          ← else 的 Expr 包装
-          e4 = ExprKind::If{ cond:e0, then_block:b0, else_branch:Some(e3) } ]
-blocks: [ b0 = Block{ stmts:[s0] }    ← then，直接是 BlockId
-          b1 = Block{ stmts:[s1] } ]  ← else 里面的块
+          e1 = ExprKind::Lit(1)
+          e2 = ExprKind::Block{ stmts:[s0] }        ← then 的块，自己就是 e2
+          e3 = ExprKind::Lit(2)
+          e4 = ExprKind::Block{ stmts:[s1] }        ← else 的块
+          e5 = ExprKind::If{ cond:e0, then_branch:e2, else_branch:Some(e4) } ]
 ```
 
-**语句有自己的 arena**：三条语句各占 `stmts` 一格，`Block.stmts` 存的是 `StmtId`（§1.2.2.1）——所以这份 dump 是三个 arena 而不是两个。
+**语句有自己的 arena**：三条语句各占 `stmts` 一格，块的 `stmts` 字段存的是 `StmtId`（§1.2.2.1）——所以这份 dump 是两个 arena（`stmts` + `exprs`）而不是一个。（2026-10-09 起块内联进 `ExprKind::Block`、不再有独立的 `blocks` arena，见 [`arch-phase2.md`](arch-phase2.md) #55。）
 
 `1` 在 then、`2` 在 else 一目了然——**这就是 parser 干的事：把扁平列表变成树**。
 
@@ -487,13 +487,12 @@ blocks: [ b0 = Block{ stmts:[s0] }    ← then，直接是 BlockId
 | 节点 | `mark` | 收尾时的 `prev_end` | 算出的 span |
 |---|---|---|---|
 | `e0 = ExprKind::Path(flag)` | token 1 | 7 | 3..7 |
-| `b0`（then 块） | token 2 | 吃掉 `}`(12..13) 后 = 13 | 8..13 |
-| `b1`（else 里的块） | token 6 | 吃掉 `}`(23..24) 后 = 24 | 19..24 |
-| `e3 = ExprKind::Block(b1)` | — | **直接抄 `b1` 的 span** | 19..24 |
-| `e4 = ExprKind::If{…}` | token 0 | 24 | 0..24 |
-| `s2 = StmtKind::Expr{e4}` | token 0 | 24 | 0..24 |
+| `e2 = ExprKind::Block{stmts:[s0]}`（then 块） | token 2 | 吃掉 `}`(12..13) 后 = 13 | 8..13 |
+| `e4 = ExprKind::Block{stmts:[s1]}`（else 块） | token 6 | 吃掉 `}`(23..24) 后 = 24 | 19..24 |
+| `e5 = ExprKind::If{…}` | token 0 | 24 | 0..24 |
+| `s2 = StmtKind::Expr{e5}` | token 0 | 24 | 0..24 |
 
-两条规矩：**纯包装节点（上表的 `e3`）的 span 一律抄内层，不自己编**；`span_from` 必须 `max(prev_end, start)`。
+两条规矩：**块节点由 `parse_block` 自己 `mark`、`span_from` 收尾**（内联后它不再有可抄的内层）；`span_from` 必须 `max(prev_end, start)`。
 
 ⚠ **本例只演示解析形状**：它是不是合法程序取决于外层块——这一段编出来的 `semi:false` 到底算「块尾」还是「必须兼容 `()` 的语句」，见块尾规则（§1.5.3）。
 

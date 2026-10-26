@@ -34,7 +34,7 @@ impl Base {
         }
     }
 
-    /// 折数字体要的进制值（sema 求常量值时用；别在那边再写一份 `0x = 16`）。
+    /// 折数字体要的进制值（`parse_int_digits` 用；别在别处再写一份 `0x = 16`）。
     pub(crate) fn radix(self) -> u32 {
         match self {
             Base::Dec => 10,
@@ -67,6 +67,24 @@ pub fn int_literal_suffix(run: &[u8]) -> Option<usize> {
             let body = run.strip_suffix(*suffix)?;
             is_digit_run(&body[digits_at..], base).then_some(body.len())
         })
+}
+
+/// 数字体的值：跳下划线、按进制累加。溢出回绕——"值超出类型范围"规范判 UB，不报错。
+pub fn parse_int_digits(run: &[u8]) -> i64 {
+    let (base, digits_at) = base_and_digits_at(run);
+    let radix = base.radix() as i64;
+    let mut num: i64 = 0;
+    for &b in &run[digits_at..] {
+        let digit = match b {
+            b'_' => continue,
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => unreachable!("lexer 已经验过字面量合法"),
+        };
+        num = num.wrapping_mul(radix).wrapping_add(digit as i64);
+    }
+    num
 }
 
 fn is_valid_int_literal(run: &[u8]) -> bool {

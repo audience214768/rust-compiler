@@ -277,7 +277,7 @@ self.expect(TokenKind::RParen)?;
 | `LetStatement` + `IdentifierBinding` | `parse_let()`——**类型可选（有推断）、初始化器必需** |
 | `ExpressionStatement` | `parse_expr_stmt()`，拆两支 |
 | `Statements` | `parse_stmts()` = `statement* expressionWithoutBlock?`（吸收规范里三条冗余分支） |
-| `BlockExpression` | `parse_block()` |
+| `BlockExpression` | `parse_block()`——直接产出 `ExprKind::Block` 节点（**块就是表达式**），四个块位置都存它的 `ExprId` |
 
 **块尾规则**：`ExpressionStatement` 必须拆两支——`ExpressionWithoutBlock` **必须带 `;`**，`ExpressionWithBlock`（`{...}` / `if` / `while` / `loop`）的 `;` 可选。否则 `{ a; b }` 的尾表达式判断会错：`{ a; b }` 合法（`b` 是块的值），`{ a }` 里 `a` 是尾表达式也合法。
 
@@ -393,7 +393,7 @@ if p.at_ts(EXPR_FIRST) && !(r.forbid_structs && p.at(T!['{'])) { expr(p); }
 
 **`x.self` / `x.Self` 不是字段访问**：`FieldExpression -> Expression . IDENTIFIER` 只收 IDENTIFIER，而 `self` / `Self` 是关键字（`keywords.md`）。`x.self()` / `x.Self()` 按语法可导出（方法名位置是 `PathExprSegment`），但规范对它们**保持沉默**——本实现让它们自然落到「方法查找找不到」那一支（`method-call-expr.md`：No matching method is a compile error），不额外判、也不假装规范有规定。
 
-**`else` 必须存 `Option<ExprId>` 而不是 `Option<BlockId>`**：`else if c {1} else {2}` 里内层 `if` 若是"块里的一条语句"，它的值必须兼容 `()`，于是这个合法的 `i32` 表达式会被类型检查拒掉。存 `ExprId` 则完全同构——`else` 后调**同一个**"解析块形式原子"的函数，得到块或 `if` 都自然。
+**`if` 的两支都存 `ExprId`**：`else if c {1} else {2}` 里内层 `if` 若是"块里的一条语句"，它的值必须兼容 `()`，于是这个合法的 `i32` 表达式会被类型检查拒掉。存 `ExprId` 则完全同构——`else` 后得到块或 `if` 都自然；`then` 那支同样是一个 `ExprId`，由 `parse_block()` 保证它一定是块表达式。
 
 **条件/循环体边界**（`if-expr.md`）：`if` / `while` 的条件里，`Name {` 处的 `{` 视为**体块**的开始。要把 struct 构造放进条件必须显式加括号：`if (S { flag: true }).flag { ... }`。但 `if { true } { ... }` 里前一个 `{` 是块值条件、后一个是体块，不适用本规则。
 
@@ -499,7 +499,7 @@ if p.at_ts(EXPR_FIRST) && !(r.forbid_structs && p.at(T!['{'])) { expr(p); }
 | 点调用有多个不同匹配方法 | |
 | 违反 use 声明兼容性保证 | |
 | 非法生命周期声明/使用/约束/省略 | 生命周期语法要**解析**，但有效性是**保证**的、不检查 |
-| 单位结果例外之外的零尺寸数据使用 | |
+| 单位结果例外之外的零尺寸数据使用 | `()` 只在**结果**位置合法；**形参** / 绑定 / 常量 / 静态量 / 赋值目的地、空 struct 与零尺寸字段、零长数组、对零尺寸值的引用与解引用，一律 UB ⇒ 不必做任何安排 |
 
 **其他明确豁免**：不要求证明终止、借用合法性、所有权合法性；不要求运行时检查、panic、栈展开；不要求整数溢出检查；不需要释放堆（**允许泄漏**）；不需要借用检查器。
 
@@ -546,7 +546,7 @@ echo 7 | xmake run -P vendor/REIMU reimu --memory=256M --stack=1M \
 
 **必须自己产的四样东西**：`print_i32` / `println_i32` / `get_i32` / **`__rx_alloc`**。REIMU 的 libc 里**一个都没有**，只有 `printf`/`scanf`/`malloc` 这些 C 函数 ⇒ 三个 I/O 写成 `printf`/`scanf` 的 IR 包装（形状见 [`../tests/custom/hello.ll`](../tests/custom/hello.ll)），`__rx_alloc` 写成 `malloc` 的包装（`backend.md` 明文允许 *call REIMU `malloc`, or inline equivalent behavior*）。
 
-⚠ **`__rx_alloc` 这一条是 2026-09-27 实测订正的**：REIMU 的 libc **没有** `__rx_alloc` 符号，直接 `declare` 它会在链接期 `Unknown symbol`（不只是三个 I/O 的问题）。所以**发出的 `.ll` 要自带它的定义**，`printer` 一并发出（决策与理由见 [`arch.md`](arch.md) §2.3.5）。
+⚠ **`__rx_alloc` 这一条是 2026-09-27 实测订正的**：REIMU 的 libc **没有** `__rx_alloc` 符号，直接 `declare` 它会在链接期 `Unknown symbol`（不只是三个 I/O 的问题）。所以**发出的 `.ll` 要自带它的定义**，**lowering 在首次用到时发进 `Module`**（包装体与格式串一起；决策与理由见 [`arch-phase2.md`](arch-phase2.md) §2.6 决策 10，谁发见 [`arch.md`](arch.md) §2.2.3）。⚠ 一旦自足，**喂 REIMU 时就不要再叠 `runtime.s`**（两边都定义这四个符号）——这一点现在**由评测机的接口保证**：喂 REIMU 的第二个文件 `{runtime}` 由我们 `BUILD` 写、留空即可（[`plan.md`](plan.md) §2.2）⇒ 上面那条命令的**单文件形态就是判分形态**。
 
 **这条闭环已经包成一条命令**（原样复用上面两条，**不重新发明**）：
 
@@ -687,6 +687,14 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 
 ⚠ 三条最容易写反的：**移位允许两侧异型**、**算术允许一层 `&` 但只有一层**、**序关系的 `&`/`&mut` 组合方向敏感**。另：期望类型**不穿透**任何运算符（穿不过去的整数推断是 UB，不报错，见 §4）。
 
+上面九组看着有五套规则，实际只有三个自由度：**每侧剥几层引用**、**剥完两侧要不要相等**、**剥完必须是什么标量**——因此实现上只需要三个助手（`ExprKind::Binary` 的每个臂 1–4 行、逐行对上表）：
+
+- `peel_shared(t)`：`&T` → `T`，非引用原样返回，`&mut T` → `None`。「只允许一层」不在这里管——`&&T` 剥完还是 `&T`，后面的标量检查会挡掉。
+- `scalar_operands(lt, rt, class)`：两侧各 `peel_shared` 一次，各自落在 `class` 认的标量上（算术 / 移位用 `is_int`，位运算用 `is_int_or_bool`）。
+- `orderable(lt, rt)`：**比较类一层都不剥**，判「两侧类型相同，或左 `&T` 恰好配右 `&mut T`」，再要求引用链底部是有序标量（**不穿 `Box`**、不穿 struct / 数组）。
+
+一元 `-` / `!` 走同一个 `peel_shared`（`-` 另加"必须是有符号整数"）。**两个操作数先都算完类型再判**，结果各自给（算术 / 位 / 移位给标量，比较给 `bool`）。
+
 ### 7.3 期望类型位点与 coercion（`types.md` §Conversions and coercions）
 
 **六个一位点**（有固定目标类型）：注解 `let` 初值（注解类型）· 常量初值（声明类型）· 赋值右操作数（目标类型）· 函数 / 方法 / 容器构造实参（声明形参）· 函数尾与 `return` 操作数（声明返回类型）· struct 字段初值（声明字段类型）。
@@ -718,13 +726,18 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 
 ### 7.4 块尾、never、循环（`block-expr.md`、`types/never.md`、`loop-expr.md`、`if-expr.md`）
 
-- **块的值与类型** = 最后一条 `semi: false` 的表达式语句；没有尾表达式且正常走完 ⇒ `()`；**每条路径都早退**（`return`/`break`/`continue`）⇒ `!`；有些路径早退、另一些走到底且没有尾表达式 ⇒ 仍是 `()`。
-- **`return` / `break` / `continue` 自身是 `!`**；`!` 可以 coerce 到任何期待类型；没有期待类型时**不约束**别的结果。`()` 与 `!` 是两回事。
-- **`loop`**：有 break 就按 §7.3 的"一处 / LUB"定类型（`break;` 供 `()`）；**一个 break 都没有 ⇒ `!`**；`break` 指向**最内层**循环（嵌套 loop 的 break 不算外层）；**不可达的 break 也参与推断**。
-- **`while` 恒 `()`**（条件恒真也一样），体必须与 `()` 类型相容（**发散体相容**）；`while` **不接受带值的 break**（`loop-expr.md`：带值 break 要求目标是 `loop`）。
-- **`while` 条件里的 `break`/`continue` 只能指向"条件内部新嵌套的循环"**——指该 `while` 自己或任何外层循环都是 compile error；`while loop { break false; } {}` 合法。
-- **`if`**：无 `else` ⇒ `()` 且 `then` 块期望 `()`；有 `else` ⇒ 两分支按 §7.3。
+**发散（diverge）= 表达式不完成正常终止**（`never.md:3-5`）；`!` 是它在类型层的表示，只用于内部、不是合法源码类型标注。判断是**局部**的：不需要停机分析，也不跨函数传播——调用一个发散函数，拿到的仍是它的声明返回类型（`never.md:21-23,72-73`）。
+
+- **块的值与类型** = 最后一条 `semi: false` 的表达式语句；没有尾表达式且正常走完 ⇒ `()`；**每条路径都早退**（`return`/`break`/`continue`）⇒ `!`；有些路径早退、另一些走到底且没有尾表达式 ⇒ 仍是 `()`（`block-expr.md:16-20`）。
+- **`return` / `break` / `continue` 自身是 `!`**（`never.md:7-8`）；`!` 可以 coerce 到任何期待类型；没有期待类型时**不约束**别的结果（`never.md:10-12`）。`()` 与 `!` 是两回事。
+- **`loop`**：有 break 就按 §7.3 的"一处 / LUB"定类型（`break;` 供 `()`）；**一个 break 都没有 ⇒ `!`**；`break` 指向**最内层**循环（嵌套 loop 的 break 不算外层）；**不可达的 break 也参与推断**；每个 break 值都是 `!` ⇒ 循环也是 `!`（`never.md:27-34`）。
+- **`while` 恒 `()`**（条件恒真也一样），体必须与 `()` 类型相容（**发散体相容**）；`while` **不接受带值的 break**（`never.md:36-37`、`loop-expr.md:17`）。
+- **`while` 条件里的 `break`/`continue` 只能指向"条件内部新嵌套的循环"**——指该 `while` 自己或任何外层循环都是 compile error；`while loop { break false; } {}` 合法。⚠ 实现上：条件**在压这一层循环之前**走，且走条件时要把**外层整摞循环栈暂时取走**（`mem::take`，走完放回），否则条件里新循环的 `break` 会被算成指向外层。
+- **`if`**：无 `else` ⇒ `()` 且 `then` 块期望 `()`；有 `else` ⇒ 两分支按 §7.3，`!` 型分支让位给另一边，两支全 `!` ⇒ `!`（`if-expr.md:22`）。
 - **函数体与 `return`**：期望 = 声明返回类型；**发散体满足任意返回类型**；调用一个发散函数，类型是它声明的返回类型（不是 `!`）。
+- **不可达代码**：仍做名字/类型/place 可变性检查；唯一豁免是 place 可变性违规（UB，不要求诊断）；名字错、类型不符、"赋值目标不是 place"在不可达代码里**照报**（`never.md:39-70`）。
+
+**实现口径**：sema 用 `TyKind::Never` 表示发散。`check_expr` 在出口按 `expected` 做 coercion 时会把 `Never` **改写成目标类型**、只在节点上留下 `Coercion::Never` ⇒ 判「某个表达式是否发散」要看 `ty_id == Never || coercion == Some(Never)`，不能只看 `ty_id`。块层能只看 `ty_id`，是因为非尾语句走的是无 `expected` 的 `check_stmt`。⚠ 已知窄口：`let` 初值 / 赋值右值发散时，当前 `check_stmt` / `Assign` 仍返回 `()`，不会把所在块标成 `!`（官方语料零命中，见 [`plan.md`](plan.md) §3.2）。
 
 ### 7.5 五条"别多做"（这些是 UB，不报错；§4 的 UB 表）
 
@@ -773,3 +786,77 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 - 同一候选上固有方法与 derive `clone` 同时命中 ⇒ **UB，不报错**，先查到的赢（`method-call-expr.md:19`）。
 
 **点号形态自动加 `&`（autoref），路径形态不加**：`s.f()` 会把 `s` 借出去，`S::f(s)` 里 `s` 是普通实参、要自己满足 `&S`（`call-expr.md:12`、`method-call-expr.md:40`）。
+
+### 7.7 路径解析：落点、段数与实参（M2 施工图）
+
+**两个命名空间**（`names.md` *Type and value namespaces*）：**Type** 与 **Value**（那行的原文是「Function, constant, local binding, or `self` in an expression」）——**常量属于 Value**。「常量上下文」（`const_eval.md` 定义的三处：`const` 初始化式、数组长度、repeat 长度）**不是第三个命名空间**，只是在一条**值**路径之上再加一条后置条件。
+
+**一条路径只可能出现在这六个槽位**（`ast::PathId` 在 AST 里只有这六个落脚点）：
+
+| # | 槽位 | 谁解析 | 段数 |
+|---|---|---|---|
+| 1 | `TypeKind::Path`（`let x: T`、形参 / 返回类型、字段类型、`impl` 目标、`as T`） | `resolve_type_path` | 只认 1 段 |
+| 2 | `ConstValueKind::Path`（`const` 初始化式、`[T; N]`、`[e; N]`） | `resolve_value_path` + 调用方后置条件 | 1 或 2 段 |
+| 3 | `ExprKind::Path`（表达式里的裸值名） | `resolve_value_path` | 同上 |
+| 4 | `ExprKind::Call.callee`，且它本身是 `ExprKind::Path` | 同上，再加段数守卫 | 同上 |
+| 5 | `ExprKind::Struct.path` | **不解析**（归定型那一趟） | — |
+| 6 | `ExprKind::Method.name`（类型是 `PathIdentSegment`，**不是** `PathId`） | **不解析**（归定型那一趟） | — |
+
+`use` 的 `UsePath` **不在表里**（parser 解析完整条就丢，不进 `ast.paths`）。
+
+**段数——先分命名空间，再看上下文限制**：
+
+- **Type 侧只认 1 段**（2 段拒）：Rx 没有模块、没有类型别名、`use` 不引入名字、关联项只有常量与函数（没有关联类型）⇒ 第二个 `::` 后面**无处可查**——`a::B`、`S::Item`、`Self::LIMIT`、`std::vec::Vec<i32>` 全都报错，**跟后面写的是什么无关**。
+- **Value 侧**：1 段查值命名空间（#2 另加「结果必须是 `Const`」、#4 另加「结果必须是 `Fn` / `Builtin`」）；2 段头段走 **Type** 命名空间查到那个 struct、再查 `assoc[sid]` 的成员名；≥3 段拒。
+- **值侧 2 段没有「未命中也放行」这一说**：头段命中 `Box` / `Vec` 构造器 ⇒ 按尾名查**内建表**（§7.6；不在表里就是错），命中具名 struct ⇒ 查 `assoc[sid]`，**未命中且尾名是 `clone` 时再看该 struct 有没有 derive `Clone`**（有 ⇒ 内建 `clone`；固有方法优先，因为它在 `assoc` 里先被查到），其余一律 `InvalidPath`。
+
+**泛型实参只有一条规则：`args` 只许挂在「命名类型的那一段」上**（判据是一个自由函数 `has_type_args(seg)`，两处共用；它数的是 **`args.types` 空不空、不是 `args` 是否为 `None`**——生命周期实参不进 `types`）。类型位置的段按类型位置的规矩来（`Box` / `Vec` **恰好 1 个**类型实参，具名 struct 与内建标量 **0 个**）；值 / 成员位置的段（2 段的 tail、凡在值命名空间命中的段、方法段）**一律拒**。这一条同时管住 `f::<i32>()`、`v.len::<i32>()`、`Config::<i32>::N`。
+
+**`resolve_type`：`ast::TypeKind` 五个变体各一条**：`Paren(t)` 递归进去（`Box<(i32)>` 走的就是这里）；`Path(p)` 交给 `resolve_type_path`；`Unit` 直接 `TyKind::Unit`；`Ref { mutable, inner }` 递归后包一层；`Array { elem, len }` **先递归 `elem`、再 `array_len(len)` 求出数、最后一起 intern**——**数的存在必须先于那次 `intern`**（§7.8）。
+
+**`resolve_type_path`：只看 `segments[0]`，多段一律错。** 整个函数两步：`segments.len() != 1` ⇒ 报错；否则看唯一的 `segments[0].name`：
+
+| `segments[0].name` | 要几个类型实参 | 产出 |
+|---|---|---|
+| `Ident` 查到 `TypeSym::BoxCtor` / `VecCtor` | 恰好一个 | `TyKind::Boxed` / `TyKind::Vec` |
+| `Ident` 是 `SelfType`（`Self`） | 零个 | `struct_ty(cur_self)`；`cur_self` 是 `None` ⇒ 报错（**`Self` 不是标识符，没有名字可查**） |
+| 其余 `Ident` | 零个 | 查作用域栈的 `types`：`TypeSym::Ty(t)` 直接用它；查不到 ⇒ 报错 |
+| `Ident` 是 `SelfValue`（`self`） | — | 报错：`self` 是接收者、不是类型名 |
+
+`self` 之所以会作为路径段出现在这里，是因为**接收者本身就是一条单段路径**（`self` 在 Rx 里只有"接收者"一个意思）——**语法收、语义拒**，与类型位置也收得下它（同一个 `PathIdentSegment`）这条语法事实对应。三种实参错法因此各归其位：`Box`（漏写实参）、`Box<i32, bool>`（写多了）、`i32<bool>`（不是容器却写了实参）。`Box<i32>` 与 `Box::<i32>` 在 AST 里是同一个东西（两种写法都落进 `PathExprSegment.args`）；`Box<i32>` 在这里**能**解析出 `TyKind::Boxed(i32)`——"这个类型能不能当 `impl` 目标"另有检查，不归这个函数管。
+
+**`resolve_value_path` 返回 `Result<ValueSym, SemError>`，没有「解析成功、但还没定」的中间态**：1 段的 `self` 不在作用域里、`Self` 当值用、`Box` / `Vec` 没有类型实参或尾名不在内建表里、2 段的头不是具名 struct / `assoc` 未命中（又不是 derive 出来的 `clone`）——**全是硬错**。内建成员（含 derive 生成的 `clone`）一律走内建表、不落 `assoc`。可达性判据因此全在**调用方**：#2（常量初值）要求结果必须是 `Const`；#4（callee）只认 `Fn` / `Builtin`，`Local` / `Const` / 解析不出具名物的一律 `NotCallable`——**函数当值是 UB ⇒ 局部量里永远装不了函数，不用去查它的类型**；`(f)()` 合法，靠剥 `Paren` 照抄 `res`。单段命中 `Fn` 就放行，**即使它被当值用**（`let f = helper;`）：规范把「函数当值」定为 UB 且不要诊断，不许因它拒程序。
+
+**`Self` 只在 `impl` 块内或 struct 声明内有意义**（*Self denotes the struct being declared or the target type of the current inherent implementation*）；三个内建 I/O 按名字直接认。
+
+**两张查询表**：`lookup_type` / `lookup_value` 都从作用域栈顶沿 `parent` 往外（各自那张表）；**`lookup_value` 不查 `assoc`**——关联常量只以 `Type::NAME` 可达，所以 `impl Config { const N: usize = 3; }` 与 `let N = 9;` 可以共存。
+
+⚠ 两条实现纪律：**`struct_items`（`StructId` ↔ `ItemId` 的桥）的下标对齐是靠人守的不变量**——`new_struct` 与 `struct_items.push(item_id)` 必须成对出现，开头加一行 `debug_assert_eq!` 就能在错位的第一时间抓住；**遍历它是 `for i in 0..n` 按下标**（`self.struct_items.iter()` 会把 `&self` 攥到循环结束、与循环体里的 `&mut self` 冲突；`ItemId` 是 `Copy`，按下标取出的借用在那一行之内就结束）——这条对 `Sema` 上所有 `Vec` / `HashMap` 字段一视同仁。
+
+### 7.8 常量求值器（M2 施工图）
+
+**三个调用点**：`const` 项的初始化式（求完与声明的类型比对）· 类型里的数组长度（`TypeKind::Array`，决定 intern 出哪个 `TyKind::Array`）· 表达式里的重复长度（`ExprKind::ArrayRepeat`）。
+
+**五种形态各一条**（`ast::ConstValueKind` 正好五个变体）：
+
+| 形态 | 怎么求 | `expected` 往下传吗 |
+|---|---|---|
+| `Int { digits, suffix }` | 切 `digits` 的进制与 `_` 分隔（复用 lexer 的 `base_and_digits_at`），折成 `i64` | 叶子 |
+| `Bool(b)` | 直接就是 `b`，类型恒为 `bool` | 不用 |
+| `Paren { inner }` | 递归进去——`(4usize)` 走的就是这里 | **传** |
+| `Neg { operand }` | 递归求出 `operand` 再取负；**要求操作数的类型是有符号整数**（`-1u32` 是负例） | **不传** |
+| `Path(p)` | `resolve_value_path`（§7.7）拿到符号、要求它是 `Const` ⇒ 取它的**声明类型与值** | **不传** |
+
+**期望类型是这条路上最容易做错的一处**：三个入口**都带期望**（`const` 项的初值式带**它声明的类型**，数组长度与重复长度带 **`usize`**）——`const N: usize = 3;` 之所以合法、`[i32; 4]` 之所以不用写后缀，都是这个原因。**`Neg` 不往下传**：`const N: isize = -1;` 规范定为 **UB**（*it needs the expected type to pass through unary minus*）⇒ 里面的字面量拿 `i32` 兜底（UB 不进测试，"多报一个错"是安全方向）。**`Path` 不往下传**：路径有它自己声明好的类型——`const N: i32 = 2;` 之后的 `[1; N]` 报错（`N` 是 `i32`、**不等于** `usize`）；若允许路径吃期望类型，这条负例会变正例。
+
+**整数字面量的类型选择只有一处**：**`suffix` → 期望类型 → `i32` 兜底**——第 4 步（表达式定型）的字面量用的也是它（§7.1 `Lit` 行）。
+
+**环检测**与布局环同一套路（三色 `White` / `Gray` / `Black` + 一张结果缓存），只是递归边换成"常量项引用另一个常量项"；**直接 / 间接 / 关联三种环都要检出**，且规范要求**在求值之前**检出。
+
+**求值族**（都在 `src/sema/mod.rs`）：
+
+- **`eval_const_item` 是唯一碰 `tables.const_values` / `const_color` 的地方**：不在表里（`White`）→ 标 `Gray` → 解析声明的类型 → 求初值 → 比对 → 标 `Black` 并写缓存；撞见 `Gray` 就是环、**在求初值之前**报。
+- **`check_consts`** 只做一件事：扫一遍 `ast.root`（顶层 `Const` 求掉、`Impl` 进 `Impl.items` 求关联常量），**不新收一张清单**。把**每一个** `const` 项都求一遍——**不管有没有人引用过它**（`const A: i32 = true;` 谁也没用也已经是非法程序）。
+- **`eval_const_value`** 走一个语法节点、**不缓存**（语法节点没有身份、且可被两个项共享）；`expected = None` 的意思是"**没有**期望类型，字面量退回 `i32`"。
+- **`array_len`** 期望类型是 `usize`、返回值收成 `u32`。⚠ **2b 也可能撞上它**（`impl [i32; N] {}`），那时 2c 还没跑 ⇒ 它必须走求值器，**不许直接读 `tables.const_values` 的缓存并假定它有值**（这类程序最终一定被"impl 目标不是 struct"拒掉，只影响报错先后）。
+- **`resolve_value_path`** 见 §7.7：常量上下文与第 4 步共用同一个函数。

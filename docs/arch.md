@@ -40,7 +40,7 @@ Clang 集成汇编器与钉版 REIMU 都必须接受
 - **中端走 LLVM IR**（课程硬要求）：内存里直接建"LLVM 的形状"，再写一个 `.ll` 文本打印器。
 - **后端直接消费内存里的 IR**，不落回文本重解析：`printer` 与 `backend` 是 `Module` 的两个平级消费者。
 - **③ 和 ⑤ 共用同一份 IR**：优化 pass 就是遍历/改写内存 IR。
-- **不建独立 HIR**：desugar（去 `Paren`、拆 `+=`、`while`→`loop`、coercion 显式化）在 AST→IR lowering 里顺手做。
+- **不建独立 HIR**：**`Ast`（形状）+ `Tables`（结论）合起来就是 rustc 里 HIR 那个角色**——sema 已经把一切语义答完、写进侧表（§1.2.3），lowering 只照抄（§2.3.2 一）。**也没有单独的 desugar 趟**：去 `Paren`、拆复合赋值、把 `while` 拆成三个块、把 `coercion` 补成 `Load`，都写在 lowering 各自的臂里（§2.3.2 五）。
 
 **driver 怎么选起点**：判分按 `stage` 分阶段判，所以 driver 要能"只跑一半"。`--stage=` 决定停在哪个阶段并输出什么；`--entry=` 只在 `parse` 阶段用（§1.3.6）。
 
@@ -64,7 +64,7 @@ Clang 集成汇编器与钉版 REIMU 都必须接受
 
 **φ（phi）。** 站在控制流汇合点回答"这个值从哪条边来"的伪指令：`x3 = φ(x1 从 then 来, x2 从 else 来)`，读作"从哪条边进来就取哪一边的值"，不生成任何机器码。⇒ 对应 `InstKind::Phi` 与 `BasicBlock.phis`（φ 永远在块首，所以单独一列）；由 mem2reg 插入（§2.3.3），lowering 不自己造。
 
-**alloca / load / store。** `alloca` 在栈上开一块空间，`store` 往里写，`load` 从里读。⇒ 这是 lowering 出来的**初始形态**（§2.3.2），mem2reg 的输入。`alloca` 是 LLVM 的叫法（allocation），它是**一条指令**，跟"分配堆内存"没关系。
+**alloca / load / store。** `alloca` 在栈上开一块空间、返回那块空间的**地址**（类型 `ptr`，它自己不写入任何东西），`store` 把一个**值**写进那个地址，`load` 从那个地址读出**值**。⚠ **`load` / `store` 的操作数是地址，不是值**——所以"这个变量能不能被 `load`"等价于"它有没有一个地址"。⇒ 这是 lowering 出来的**初始形态**（§2.3.2），mem2reg 的输入。`alloca` 是 LLVM 的叫法（allocation），它是**一条指令**，跟"分配堆内存"没关系。
 
 **mem2reg。** 名字就是定义：**mem**ory **to** **reg**ister。干的活：**一个标量变量如果从没被取过地址，就删掉它的 `alloca`/`load`/`store`，改写成 SSA 名，并在需要的地方补 φ**。⇒ 主题在 §2.3.3，前置是那个叫 `is_promotable` 的谓词。
 
@@ -88,7 +88,7 @@ fn main() {
 | 阶段 | 这份程序变成什么 |
 |---|---|
 | ① 词法 | 约 24 个 `Token{ kind, span }`，`fn` `main` `(` `)` `{` `let` `x` `=` `1` `+` `2` `;` `if` … 一字排开 |
-| ① 语法 | 一棵树：`ItemKind::Fn` → `Block` → [`StmtKind::Let{ init: ExprKind::Binary(Add, …) }`, `StmtKind::Expr(ExprKind::If{ cond: ExprKind::Binary(Lt, …), then_block })`] |
+| ① 语法 | 一棵树：`ItemKind::Fn` → `ExprKind::Block`（块就是表达式节点，装着语句）→ [`StmtKind::Let{ init: ExprKind::Binary(Add, …) }`, `StmtKind::Expr(ExprKind::If{ cond: ExprKind::Binary(Lt, …), then_branch })`] |
 | ② 语义 | AST 不变，`Tables` 填上：`x` 解析到某个局部变量、`x < 3` 的类型是 `bool`、`print_i32` 解析到内建、各处的 coercion 记录 |
 | ③ 中端 | `define i32 @main()`，一个基本块做加法，一个 `icmp slt` + `br`，两个后继块（then / join） |
 | ④ 后端 | `addi`/`lw`/`sw`/`blt`/`call print_i32` 等指令，配栈帧调整 |
@@ -96,7 +96,7 @@ fn main() {
 
 ### 0.4 三条贯穿全流程的约定
 
-**一、arena + index。** 节点按种类分 `Vec<T>` 存，各配**自己的 newtype id**（`ExprId` / `BlockId` / `ItemId` / `TypeId` / `PathId` / `ConstValueId`），节点之间靠 id 引用，**节点定义里不出现 `Box`**。自查信号：**如果被迫加了 `Box`，说明某个位置漏了一个 id**。用 `usize` 而不是 `u32`，省掉每处访问的 `as usize`。同一套习惯在 IR 层再用一遍（§2.2.2 的六个 id），**跨 arena 传错 id 是编译错误**。
+**一、arena + index。** 节点按种类分 `Vec<T>` 存，各配**自己的 newtype id**（`ExprId` / `ItemId` / `TypeId` / `PathId` / `ConstValueId`），节点之间靠 id 引用，**节点定义里不出现 `Box`**。自查信号：**如果被迫加了 `Box`，说明某个位置漏了一个 id**。用 `usize` 而不是 `u32`，省掉每处访问的 `as usize`。同一套习惯在 IR 层再用一遍（§2.2.2 的六个 id），**跨 arena 传错 id 是编译错误**。
 
 **二、Span 贯穿，不存文本。** 节点只记**字节区间**（`Span { start: u32, end: u32 }`），要文本时切 `&src[span.start..span.end]`。三条推论：
 
@@ -278,7 +278,6 @@ main()
 pub struct Ast {
     pub items:  Vec<Item>,       // 池子：顶层项 + 所有 impl 的关联项（见下）
     pub root:   Vec<ItemId>,     // 顶层列表：遍历程序入口读这个，不是 items
-    pub blocks: Vec<Block>,
     pub stmts:  Vec<Stmt>,
     pub exprs:  Vec<Expr>,
     pub types:  Vec<Type>,
@@ -288,7 +287,7 @@ pub struct Ast {
 }
 ```
 
-**七个 id 各是一个独立 newtype**（`ExprId` / `BlockId` / `StmtId` / `ItemId` / `TypeId` / `PathId` / `ConstValueId`）：形状相同、互不相通 ⇒「把 `BlockId` 传给要 `ExprId` 的地方」是**编译错误**（防手滑，不防两个 `Ast` 之间混用）。
+**六个 id 各是一个独立 newtype**（`ExprId` / `StmtId` / `ItemId` / `TypeId` / `PathId` / `ConstValueId`）：形状相同、互不相通 ⇒「把 `StmtId` 传给要 `ExprId` 的地方」是**编译错误**（防手滑，不防两个 `Ast` 之间混用）。**块没有自己的 id**：块就是表达式（下一段）。
 
 **`items` 和 `root` 是两个字段**：`impl` 的关联项也是 `Item`、和顶层项进同一个池子 ⇒「池子」和「顶层列表」不再是同一个东西（`fn a(){} impl S{fn m(){}} fn b(){}` ⇒ `items = [a, m, b]` 而 `root = [a, b]`）。**两类不进 `root`**：impl 的关联项**占** `items` 的槽位但可达性走 `Impl` 节点，`use` 声明解析完整条丢弃、**连槽位都不占**。
 
@@ -297,7 +296,7 @@ pub struct Ast {
 **节点定义三条模板**（施工图是 [`spec-mapping.md`](spec-mapping.md) §2 的产生式映射）：
 
 1. **子节点一律 `Id`**——递归全部由 id 打断，节点定义里**不出现 `Box`**。自查信号：某处被迫写 `Box` ⇒ 那里漏了一个 id。
-2. **名字/字面量一律不存 `String`**，要文本时切 `src`；名字包一层 `Name`，字面量是裸 `Span`。
+2. **名字/字面量一律不存 `String`**，要文本时切 `src`；名字包一层 `Name`，字面量的**文本**是裸 `Span`。⚠ **但字面量的"值"就在 parser 算出来、存进节点**（`Lit::Int { digits, suffix, value }`，`ConstValueKind::Int` 同形）：它的比特只由 token 文本决定（进制前缀、数字体、跳下划线、wrapping 累加），**不需要任何上下文**——类型由 sema 定，而"值超出类型范围"规范判 UB、不报错（`literal-expr.md`、`undefined-behavior.md`）⇒ 它是**语法事实**，归 AST。`Lit::Bool(bool)` 一直如此，这条只是把 `Int` 补齐（rustc 同形：`LitKind::Int(u128, LitIntType)`，值在 parser 由 `integer_lit` 算出、后缀只记类型线索）。算值的循环住在 `lexer.rs`，与 `base_and_digits_at` / `int_literal_suffix` 相邻。
 3. **`span` 不塞进每个变体**，是外层包装 struct 的一个字段。
 
 **规范产生式与 AST 变体不是一一对应**：表达式的 37 个具名产生式压成 `ExprKind` 的 **25 个变体**（载荷形状不同的成为变体；19 个中缀运算符压成一个 `Binary { op }`；纯语法分层消失）。两处**不压缩**：括号必须留成 `Paren`；前缀 5 个运算符是 `Neg` / `Not` / `Deref` / `Ref` 四个变体——它们的语义签名三种都不一样（`-`/`!` 是值→值、`*` 的结果是 **place**、`&`/`&mut` 吃 place）。`ExprKind` 的 **48** 字节由 `ast.rs` 的尺寸断言测试守着。
@@ -308,11 +307,11 @@ pub struct Ast {
 |---|---|
 | `Item` | `Fn { name, has_generic_params, recv: Option<Receiver>, params, ret: Option<TypeId>, body }`、`Struct { derives, name, fields }`、`Const { name, ty, const_value_id }`、`Impl { target, items: Vec<ItemId> }`；**没有 `Use`** |
 | `Stmt` | `Empty` / `Let { binding, mutable, ty: Option<TypeId>, init }` / `Expr { expr, semi: bool }`——`semi` 必须如实记（§1.3.5） |
-| `Block` | `{ stmts: Vec<StmtId>, span }`，**没有 `tail` 字段**；"谁是块尾"由语义阶段从 `stmts` 现算（`Sema::block_tail_expr`，§2.2.1） |
-| `Expr` | 25 个变体；`else_branch: Option<ExprId>`（`else if` 链要求 `else` 后跟表达式），而 `then_block` 是 `BlockId`——这个不对称是忠实于规范 |
+| `ExprKind::Block` | `{ stmts: Vec<StmtId> }`——**块就是表达式**，装着自己的语句；函数体、`loop` / `while` 的体、`if` 的两支都存 `ExprId` 指向它。**没有 `tail` 字段**："谁是块尾"由语义阶段从 `stmts` 现算（`Sema::check_block` 内部） |
+| `Expr` | 25 个变体；`If { cond, then_branch, else_branch }` 两支都是块表达式节点——`then_branch` 由 parser 保证是 `ExprKind::Block`，`else_branch` 的块可以换成 `else if` |
 | `Type` | 只有 5 支：`Paren` / `Unit` / `Path` / `Ref { mutable, inner }` / `Array { elem, len }` |
 | `Path` | `segments: Vec<PathExprSegment>`；`PathIdentSegment` 三支 `Ident(Name)` / `SelfValue` / `SelfType` 必须可区分；`GenericArgs` 只留类型实参（生命周期实参已丢） |
-| `ConstValue` | **另一套受限语法**（`Int` / `Bool` / `Path` / `Neg` / `Paren`），不复用 `Expr`——`const A: i32 = 1 + 2;` 必须报错，而 `ConstValue` 里 `1 + 2` **根本无法表达**：**不变式写在类型里** |
+| `ConstValue` | **另一套受限语法**（`Int` / `Bool` / `Path` / `Neg` / `Paren`），不复用 `Expr`——`const A: i32 = 1 + 2;` 必须报错，而 `ConstValue` 里 `1 + 2` **根本无法表达**：**不变式写在类型里**。`Int` 与 `Lit::Int` 同形（带算好的 `value`，模板 2） |
 | `Name` | 名字的统一载体，**故意不派生 `PartialEq`/`Eq`/`Hash`** ⇒「按位置比名字」（两个 `foo` 写在不同行就判不相等）是**编译错误**，真正的比较走 sema（§2.2.1） |
 
 **两条是 parser 保证、不是类型保证**（sema 可以依赖但要知情）：① `ConstValueKind::Neg` 的操作数不会是 `Neg`（`--1` 非法，`parse_const_value()` 挡的，有 `debug_assert`）；② **`Magnitude` 没有自己的类型**，所以「常量位置只允许 `-`」也是 parser 挡的。
@@ -341,7 +340,10 @@ pub struct Tables {
     pub exprs: Vec<ExprInfo>,     // 与 ast.exprs 同序同长：一个表达式一行结论
     pub let_tys: Vec<Option<TyId>>, // 与 ast.stmts 同序同长：每条 `let` 转换后的类型（binding 读它，lowering 开槽用）
     pub const_values: HashMap<ItemId, (ConstVal, TyId)>, // 常量项的值与类型
+    pub fn_sig: HashMap<ItemId, FnSig>, // 每个函数的签名（recv / params / ret）：定义处（发 `define`）与调用点读同一份
+    pub value_to_impl: HashMap<ItemId, StructId>, // `impl` 里的每个 item → 它属于哪个 struct（方法 mangle 成 `__rx.Point.sum` 用）
 }
+// ⚠ struct_items（StructId ↔ ItemId 的桥）**不在 Tables 里**：它只在 check 内部由第 2a 步交给第 3 步用，出 check 时已无人读 ⇒ 住 `Sema` 私有
 
 pub struct ExprInfo {
     pub res: Option<ValueSym>,      // 名字解析结果（解析到哪个绑定 / 函数 / 常量 / 内置）
@@ -351,7 +353,9 @@ pub struct ExprInfo {
 }
 ```
 
-**`ty_id` 与 `coercion` 是同一件事的两面**：`ty_id` 是转换**后**的类型（下游 codegen 按它选 load / 位宽），来源类型与"做了什么调整"由 `coercion` 说（六种：`Identity` / `MutToShared` / `RefToInner` / `Never` / `AutoRef` / `AutoRefMut`，后两种来自方法查找，见本节末尾）。两者在 `check_expr` 的出口一次写下；LUB 换目标时由消费它的臂回填，点号调用给接收者补的自动借用写在被调的那个接收者表达式上。**落表口径只有一条：类型真的变了才写**（`Identity` 只是 `coerce` 的返回值，从不进表），于是 `coercion.is_some()` ⟺ 这个表达式的值需要动一下。
+⚠ **字面量的值**不进这张表：它由 parser 算好、住 AST 节点上（§2.2.1 节点定义模板 2）。判据是"**要不要看上下文**"——这张表里的四格（`res` / `ty_id` / `coercion` / `cat`）全是"看了上下文才知道"的结论；字面量的值自足（进制在 token 文本里、下划线跳掉、wrapping 累加），**类型才需要上下文**（后缀 → 期望类型 → `i32` 兜底，`literal-expr.md` § Integer typing and range）⇒ 值与类型分开走。
+
+**`ty_id` 与 `coercion` 是同一件事的两面**：`ty_id` 是转换**后**的类型（下游 codegen 按它选 load / 位宽），来源类型与"做了什么调整"由 `coercion` 说（六种：`Identity` / `MutToShared` / `RefToInner` / `Never` / `AutoRef` / `AutoRefMut`，后两种来自方法查找，见本节末尾）。两者在 `check_expr` 的出口一次写下；LUB 挑出公共类型后由消费它的臂回填，**回填的落点是产出那个值的表达式节点自己**（`if` 的两支就是分支表达式本身、数组的元素、`break` 的值），点号调用给接收者补的自动借用写在被调的那个接收者表达式上。**落表口径只有一条：类型真的变了才写**（`Identity` 只是 `coerce` 的返回值，从不进表），于是 `coercion.is_some()` ⟺ 这个表达式的值需要动一下。
 
 **`cat` 是二选一，但 `Place` 那一支带一个三态**：`Category::Place(PlaceMut) | Category::Value`。判据是"写路径上跨过共享引用没有"——跨过一层 `&` 之后，再多的 `*` 也拿不回可写（`operator-expr.md`）：
 
@@ -383,9 +387,9 @@ pub struct ExprInfo {
 
 **粒度是一行结论**：名字解析、类型、转换、place 判定**都在同一行**，按表达式 id 读一次就拿到全部（`resolutions` / `expr_cat` / `coercions` 这类分表不再单列）。`ValueSym` 是名字解析的四种归宿：局部绑定（`Local`）、函数（`Fn`）、常量项（`Const`）、编译器内置（`Builtin`——`println_i32` 这类没有源码 `ItemId` 的函数，以及 `Box` / `Vec` 的关联函数）。**结构体成员也是这四种之一**：`assoc[sid]` 里装的就是 `ValueSym`，但**只装源码 `impl` 项**（方法落 `Fn`、关联常量落 `Const`）；`Box` / `Vec` 的内建成员与 derive 出来的 `clone` **不进 `assoc`**，走方法查找候选链上并列的那张内建表。
 
-**`item_sig`（`ItemId → FnSig { recv, params, ret }`，每个槽位是 `ParamSig { ty, binding_mut }`）留在 `Sema` 内部**，不进 `Tables`：读它的只有 sema 自己（调用检查、`self`、参数类型、参数与接收者的绑定可变性）；后端靠 `ExprInfo.res` 知道"调的是谁"，靠每行 `ty_id` 知道类型。它在**走函数体之前**由一趟专门的预扫填满（`check_fn_sigs`）——签名里的 `Self` 在这一趟就换成所属 struct 的实际类型，此后调用点与**声明处**读的是同一份结论，前向引用（`main` 调后面才声明的函数）也不再需要"先解析再回来"。
+**`fn_sig`（`ItemId → FnSig { recv, params, ret }`，每个槽位是 `ParamSig { ty, binding_mut }`）住在 `Tables` 里**——`Tables` 是"检查完的结论"的容器，与它同批住进去的还有 `value_to_impl`（方法项 → 所属 struct）：`Checked` 只有 `tables` 与 `tys` 两个口子，结论一律走 `Tables` 交出去，不再往 `Checked` 上加字段。**准入判据是"出 check 之后还有没有读者"**：`struct_items`（`StructId` ↔ `ItemId` 的桥）只在第 2a 步与第 3 步之间交接一次，出 `check` 已无人读 ⇒ 它留在 `Sema` 私有，不进 `Tables`（[`arch-phase2.md`](arch-phase2.md) #62）。sema 自己读它是为了**拒或收**（调用检查、`self`、参数类型、参数与接收者的绑定可变性）——**调用点并不需要它**（靠 `ExprInfo.res` 知道"调的是谁"、靠每行 `ty_id` 知道类型）；lowering 读它是为了**发 `define`**：`define internal i32 @__rx.Point.sum(ptr %0)` 要知道形参类型、有没有接收者，这些只有这张表答得出。它在**走函数体之前**由一趟专门的预扫填满（`check_fn_sigs`）——签名里的 `Self` 在这一趟就换成所属 struct 的实际类型，此后调用点与**声明处**读的是同一份结论，前向引用（`main` 调后面才声明的函数）也不再需要"先解析再回来"。
 
-**没有块表**：`ast.blocks` 与 `ast.exprs` 是两个独立的 arena（块 id 与表达式 id 数值上会撞车），块类型用 `check_block` 的返回值向上传、不落表；lowering 若真要按 `BlockId` 查类型，再加一行 `blocks: Vec<Option<TyId>>` 即可。
+**块类型用 `check_block` 的返回值向上传**，不另建表（`Tables.exprs` 的每一行已经覆盖到块）。块表达式节点自己那行由它走的门决定：**走 `check_expr` 的**（被当值用的块、`if` 的两支）在节点上留下 `ty_id` 与 `cat`；**直接调 `check_block` 的**（函数体、`loop` / `while` 的体——它们的错误种类要求走这一支）行留空，今天没有读取方。
 
 **AST 建完就定长**（parser 一返回就不再增删节点）⇒ 侧表与对应 arena 同序同长，按 id 稠密索引（给 `Vec` 实现 `Index<ExprId>` 后读起来像数组）。⚠ **侧表必须按 id 写下标，不能 push**：parser 建节点是**后序**（子节点先于父节点进 arena），sema 走 AST 是**前序**——push 会让表**静默错位**（不 panic，只是错）。`Tables::sized_like(ast)` 先按各 arena 的长度分配好，遍历时按下标写。
 
@@ -493,14 +497,14 @@ main ──&[u8]──► parse_crate ──► Ast ──► sema::check ──
 | 函数 | 定义在 | 谁调 |
 |---|---|---|
 | `sema::check(ast: &Ast, src: &[u8]) -> Result<Checked, SemError>` | `sema/mod.rs` | driver。**必须同时收 `src`**：诊断要渲染「实际是 `box`」那半句，而 `TokenKind` 无载荷（§0.4） |
-| `ir::lower::program(ast: &Ast, ck: Checked) -> Module` | `ir/lower.rs` | driver。**`Checked` 按值收**：`tys` 移进 `Module`，`tables` 就此析构 |
+| `ir::lower::program(ast: &Ast, src: &[u8], ck: Checked) -> Module` | `ir/lower.rs` | driver。**`Checked` 按值收**：`tys` 移进 `Module`、`tables` 就此析构；`src` 与 `ast` 一样只借——铸名要切名字文本 |
 | `ir::printer::print(m: &Module) -> String` | `ir/printer.rs` | driver 的 `--emit-ll`（挂在 `--stage=` 之外） |
 
 ```rust
 pub struct Checked { pub tables: Tables, pub tys: TyArena }   // ★ 两个都是 sema 造的，一起交出去
 ```
 
-**为什么 `Checked` 是必需的一层**：`TyArena` 长在 `Sema` 身上，sema 一结束就随它析构，而 lowering 与后端都要按 `TyId` 查布局（`Layout { size, align }`）⇒ `check()` 必须把 `tables` 与 `tys` **一起**交出来。`check()` 的返回类型与 driver 的接线都已按这个形状落好。
+**`Checked` 这一层服务什么**：`TyArena` 长在 `Sema` 身上，sema 一结束就随它析构，而 lowering 与后端都要按 `TyId` 查布局（`Layout { size, align }`）⇒ `check()` 必须把 `tables` 与 `tys` **一起**交出来。
 
 **所有权与可变性**：
 
@@ -511,6 +515,39 @@ pub struct Checked { pub tables: Tables, pub tys: TyArena }   // ★ 两个都�
 | `TyArena` | `sema::check` | `main` → **移进 `Module`** | 造完只读 | 阶段三、四 |
 | `Module` | `ir::lower::program` | `main` → printer / passes / backend | passes 期可变 | 到编译结束 |
 | `SemError` | `sema::check` | 按值传递 | — | `main` 打印完 `exit(1)` |
+
+**承上启下**：上游是 `Checked`，下游是 `Module`。三张清单。
+
+**① lowering 从 `Checked` 里读什么**（每格只读，不重算）：
+
+| 读什么 | 在哪个节点读 | 决定什么 |
+|---|---|---|
+| `tables.exprs[e].ty_id` | 每个表达式 | 指令 opcode（`sdiv`/`udiv`、`ashr`/`lshr`）、比较谓词、load/store 宽度、`alloca` 的类型 |
+| `tables.exprs[e].cat` | 每个表达式 | 要地址时走 `lower_place`、要值时走 `lower_value`（§2.3.2 一的契约表） |
+| `tables.exprs[e].coercion` | 每个表达式 | 取值处那次转换要不要补动作——`MutToShared` / `Never` / `AutoRef` / `AutoRefMut` **零指令**（运行期全是同一个 `ptr`，后两个只是"取地址"）；**`RefToInner` 沿类型链补若干条 `Load`**（§2.3.2 五"解引用链"）。⚠ **`as` 不在这里**：`Cast` 那一臂现看操作数类型——`bool` ⇒ 一条 `Zext`，四种 32 位整数互转零指令 |
+| `tables.exprs[e].res` | 只有 `Path` 那一支会写（`Paren` 照抄） | `Local` → `vars` 表的键；`Fn`/`Builtin` → callee；`Const` → 内联成常量 |
+| `tables.let_tys[stmt]` | `Let` 语句 | entry 块里那条 `alloca` 的类型 |
+| `tables.const_values[item]` | 常量路径 | 内联成 `Const` |
+| `tys.layout_of(t)` | 每条 `alloca` / `GEP` / `Memcpy` | 字节数与对齐 |
+| `tys.kind(t)` | 凡按类型分支处 | 是不是 `Struct` / `Array` / `Boxed` |
+| `tys.struct_def(sid)` | 字段访问、struct 字面量 | `gep …, i32 0, i32 k` 的 `k`、字段序 |
+| `Builtin::sig(&mut tys)` | 每个内建调用 | 实参类型与返回类型（与用户函数共用 `FnSig` 这个形状） |
+
+**② `Module` 交给下游什么**：
+
+| 消费者 | 读它的什么 |
+|---|---|
+| `printer` | 全部：`funcs` / `globals` / `consts` / `struct_tys` / `tys`（类型按 §2.2.1 的**两张**拼写表翻译：值 / 常量 / 全局 / 签名查 `IrTy` 那张，聚合的展开查 `TyKind` 那张） |
+| `passes/`（阶段四） | `Function.insts` / `blocks` / `use_def`——按 `InstId`、`ValueId` 索引的扁平 arena |
+| `backend/`（阶段三） | `Function.ret` / `sret` / `params`、`BasicBlock.insts`、`Terminator`、`InstKind`、`tys.layout_of` |
+
+**③ 类型怎么过边界**：IR 有自己的机器类型空间 `IrTy`（§2.2.1 末尾）——值 / 常量 / 全局 / 函数签名填的都是它，`Checked` 交出来的 `TyArena` 从 lowering 起**只读**，不再有"lowering 往里加槽类型"这回事。`TyId` 只留在**要布局 / 要形状**的载荷上：`Alloca(TyId)`、`Gep.pointee`、`GepStep.ty`、`Function.sret`（[`arch-phase2.md`](arch-phase2.md) #63）。**两样 `TyKind` 里写不出的东西由此各有了位置**：格式串的字节串是 `IrTy::Bytes(n)`、ABI 符号签名里的裸 `ptr` 是 `IrTy::Ptr(unit)` 占位——都不进 `TyKind`。
+
+**已落的口子**（都落在 `TyArena` 上，除最后一条）：`StructDef.name`（2a 造壳时填）、`struct_def(StructId) -> &StructDef`、`kind_of(TyId) -> TyKind`（`TyKind: Copy` ⇒ 按值给、不借住 arena）、`is_scalar(TyId)`、`size_of` / `align_of`（后两个**免 `Result`**：`check_layouts` 收尾把每个 `TyId` 的布局算完并缓存了）、`program(ast, src, ck)`。判据都是"**手边只剩一个 id**"——`StructId` 要名字、`Span` 要文本、`TyId` 要形状与字节数。
+
+**`TyArena` 的字段一个都不开 `pub`，只开方法**：五张表之间的同步（`kinds` ↕ `layouts` 同长、`structs` ↕ `struct_ty` ↕ `visiting` 同长、`interner` 是 `kinds` 的反向索引）由 `intern` / `new_struct` / `finish_struct` 三个动作守着——**读写这些表的能力就是造类型的能力**，而造类型的唯一对外入口是 `pub fn intern(&mut self, kind) -> TyId`（它顺便保证去重 ⇒「两个 `TyId` 相等 ⟺ 类型相同」这条全流水线依赖的性质）。**`intern` 如今只有 sema 自己用**：lowering 要造的槽地址是 `IrTy::Ptr(T)`、ABI 占位是 `IrTy::Ptr(unit)`，都不再往 `TyArena` 里加东西（§2.1③、[`arch-phase2.md`](arch-phase2.md) #63）。
+
+拼写表落在 `ir/printer.rs` 的 `ty_str`（`TyKind`）与 `ir_ty_str`（`IrTy`）两个函数（§2.2.4）；`layout_of` 返 `Result`，`size_of` / `align_of` 是免 `Result` 的包装。
 
 **分层规则**：
 
@@ -528,11 +565,11 @@ pub struct Checked { pub tables: Tables, pub tys: TyArena }   // ★ 两个都�
 
 #### 2.2.1 sema：驱动器、类型与侧表
 
-**遍历 AST 的那个东西是 `Sema`**——`check()` 的全部状态都在它身上，`check` 自己只做"建它 → 走一遍 → 交出产物"三件事（§2.3.1）：
+**遍历 AST 的那个东西是 `Sema`**——`check()` 的全部状态都在它身上，`check` 自己只做"建它 → 走一遍 → 交出产物"三件事（走法见 §2.3.1）：
 
 ```rust
 struct Sema<'a> {
-    ast:       &'a Ast,       // 只读：按 ExprId / BlockId / ItemId 取回节点
+    ast:       &'a Ast,       // 只读：按 ExprId / ItemId 取回节点
     src:       &'a [u8],      // 与 ast 并列的只读输入；全 sema 只有 Sema::text 一处能把它切成文本
     tys:       TyArena,       // 边解析边 intern
     tables:    Tables,        // 按下标填；结束时交出去
@@ -540,20 +577,16 @@ struct Sema<'a> {
     loops:     Vec<LoopInfo>, // 循环栈（Loop / While）：`break` / `continue` 只在它非空时合法；每层记 kind、期望类型、已见的 break 值类型
     cur_ret:   Option<TyId>,  // 当前函数的声明返回类型：函数尾与 `return` 的期望类型就是它
     cur_self:  Option<StructId>, // `Self` 指谁：正在声明字段的那个 struct，或正在走的 impl 的目标
-    struct_items: Vec<ItemId>,   // 2a 收的 struct item，按声明顺序；下标即 StructId —— 桥，第 3 步靠它回到 AST
-    item_sig:  HashMap<ItemId, FnSig>, // 每个函数的签名：接收者 / 参数 / 返回类型（每槽一个 `ParamSig`，带 `binding_mut`）
     const_color: HashMap<ItemId, Color>, // 2c 的环检测：只装**进过**的常量项，不在表里 = 没进过（求出来的值在 `tables.const_values`）
     assoc:     HashMap<StructId, HashMap<&'a str, ValueSym>>,  // 每个 struct 的关联项命名空间
 }
 ```
 
-**新加一张表的准入条件：留桥、留索引，不留"筛选副本"、不留"纯缓存标量"。** **桥** = 连接两个**互不认识的 id 空间**、且映射**重算不出来**的表（`struct_items`：`StructId` ↔ `ItemId`；好处是**可断言**，稠密有序）；**索引** = 把现存的东西**按另一把键**重排（`assoc`、`struct_ty`；判据是"换了一把键"，**不是**"键空间无界"）；**筛选副本** = 把现存列表按 `kind` 筛一遍得到的清单，**不收**（顶层 `impl` / `const` 本来就在 `ast.root` 里，三条子趟都直接扫它；多一张副本就多一条"必须记得 push"的**静默**失败面）；**纯缓存标量** = 能一个表达式推出来的标量，**不收、改成方法**（`cur_scope()` 恒等于 `ScopeId(scopes.len() - 1)`）。**分界线：是不是"得恢复"**——**压栈时写一次**的（`Scope.parent`）留着是廉价的显式化；**每次弹栈都要记得恢复**的（`cur_scope` 字段）是纯 bug 面。逐个字段的审计与完整推导见 [`arch-phase2.md`](arch-phase2.md) §2.2.1。
+**新加一张表的准入条件：留桥、留索引，不留"筛选副本"、不留"纯缓存标量"。** **桥** = 连接两个**互不认识的 id 空间**、且映射**重算不出来**的表（`tables.struct_items`：`StructId` ↔ `ItemId`；好处是稠密有序、可断言）；**索引** = 把现存的东西**按另一把键**重排（`assoc`、`struct_ty`；判据是"换了一把键"，**不是**"键空间无界"）；**筛选副本** = 把现存列表按 `kind` 筛一遍得到的清单，**不收**（顶层 `impl` / `const` 本来就在 `ast.root` 里，三条子趟都直接扫它）；**纯缓存标量** = 能一个表达式推出来的标量，**不收、改成方法**（`cur_scope()` 恒等于 `ScopeId(scopes.len() - 1)`）。逐个字段的审计见 [`arch-phase2.md`](arch-phase2.md) §2.2.1。
 
-**常量求值的两张平行表**，**都按 `ast::ItemId` 作键、都只装常量项**：`tables.const_values` 装求出来的 `(值, 类型)`（**不在表里** = 还没求过；它在 `Tables` 里，因为 lowering 内联常量路径时要读），`const_color` 装同一个项的环检测色（**不在表里** = 没进过；纯过程状态，走完就没用了，留在 `Sema`）。**值带着类型一起存**——`const N: i32 = 2;` 与 `const N: usize = 2;` 的值都是 `Int(2)`，差别只在那个 `TyId`，而"数组长度必须是 `usize`"这条负例正是靠比对它才拒得掉。`ConstVal` 只有两支：`Int(i64)`（★ 载荷是 i64 不是 i32：`const N: u32 = 4000000000;` 合法，i32 装不下）与 `Bool(bool)`（★ 必须与 `Int` 分家：`const N: i32 = true;` 与 `const N: bool = true;` 只差这一支）。
+**常量求值的两张平行表**，**都按 `ast::ItemId` 作键、都只装常量项**：`tables.const_values` 装求出来的 `(值, 类型)`（**不在表里** = 还没求过；它在 `Tables` 里，因为 lowering 内联常量路径时要读），`const_color` 装同一个项的环检测色（**不在表里** = 没进过；纯过程状态，走完就没用了，留在 `Sema`）。**值带着类型一起存**——`const N: i32 = 2;` 与 `const N: usize = 2;` 的值都是 `Int(2)`，差别只在那个 `TyId`，而"数组长度必须是 `usize`"这条负例正是靠比对它才拒得掉。`ConstVal` 只有两支：`Int(i64)`（★ 载荷是 i64 不是 i32：`const N: u32 = 4000000000;` 合法，i32 装不下）与 `Bool(bool)`（★ 必须与 `Int` 分家：`const N: i32 = true;` 与 `const N: bool = true;` 只差这一支）。**`Color { White, Gray, Black }` 是环检测的三态**（没进过 / 正在这条递归链上 / 算完了），两处环检测共用这三个名字（常量环 2c、布局环），但**各自一张表、各自一把键**——`const_color` 那边第三个状态由"不在表里"承担。
 
-**`Color { White, Gray, Black }` 是环检测的三态**（没进过 / 正在这条递归链上 / 算完了），两处环检测共用这三个名字（2c 与布局环），但**各自一张表、各自一把键**：`const_color` 那边**第三个状态由"不在表里"承担**（读到 `None` 就是 `White`），`Color::White` 这个值此后只有 `visiting` 在构造。为什么两态不够，见下文布局环。
-
-**规范把名字分成三个命名空间**（`names.md`），分别住在这里：
+**名字分三类，分别住在这里**（`names.md` 定义的**命名空间**只有 Type 与 Value；Field 是第三类名字，不是命名空间、也不进作用域栈）：
 
 | 命名空间 | 住在哪 | 谁消费它 |
 |---|---|---|
@@ -571,7 +604,7 @@ pub enum BindingId { Param { item: ItemId, index: usize }, Let(StmtId), Recv(Ite
 
 pub enum ValueSym {
     Local(BindingId),  // let 绑定 / 形参 / 接收者。lowering 的 vars 表（BindingId → alloca）拿它做键
-    Fn(ast::ItemId),   // 顶层函数或方法：函数体在 ast.items 里、签名在 item_sig 里，这里只记身份、不复制
+    Fn(ast::ItemId),   // 顶层函数或方法：函数体在 ast.items 里、签名在 fn_sig 里，这里只记身份、不复制
     Const(ast::ItemId),// 顶层常量或关联常量
     Builtin(Builtin),  // 编译器提供、没有源码 ItemId 的函数（见下）
 }
@@ -592,17 +625,15 @@ pub struct FnSig { recv: Option<ParamSig>, params: Vec<ParamSig>, ret: TyId }
 pub struct ParamSig { pub ty: TyId, pub binding_mut: bool }
 ```
 
-**`ParamSig` 比 `TyId` 多一个 `binding_mut` 是必需的**：类型答不出"这个绑定能不能重新赋值"。`Path` 落到 `BindingId::Let` 时读 AST 上那个 `mut` 就够了（`let` 不属于任何签名），但形参与接收者的 `mut` 写在**函数签名**上、离使用点很远 ⇒ 预扫时一并收进 `FnSig`，此后 `Path` 只查表。**`recv` 上有两个不同的 `mut`，正好是交叉的**：`&mut self` 是**引用可变、绑定不可变**（`self` 能改字段、不能把自己重新赋值），`mut self` 是**无引用、绑定可变**。"引用可不可变"编码在 `ty` 里，"绑定可不可变"就是 `binding_mut`——`fn f(&mut self) { self = …; }` 非法正是靠后者拒掉。内建每个槽位填 `binding_mut: false`：这不是占位，是**真值**——规范 `undefined-behavior/builtin.md` 给的就是 `fn print_i32(value: i32) -> ();`，本来就没有 `mut`。
+**`ParamSig` 比 `TyId` 多一个 `binding_mut` 是必需的**：类型答不出"这个绑定能不能重新赋值"；`let` 的 `mut` 能现读 AST（绑定就在那条语句上），而**形参与接收者的 `mut` 写在函数签名上、离使用点很远** ⇒ 预扫时一并收进 `FnSig`（§2.3.1），此后 `Path` 只查表。**接收者上两个不同的 `mut` 正好是交叉的**：`&mut self` 是引用可变、绑定不可变（`self` 能改字段、不能给自己重新赋值），`mut self` 是无引用、绑定可变。**载荷是"接收者 / 容器的具体类型"而不是身份**：内建的签名随类型而变（`Vec<i32>::push` 收 `i32`、`Vec<bool>::push` 收 `bool`），由 `Builtin::sig(&self, tys) -> FnSig` 现算，**`sig` 是内建签名唯一的出处**。
 
-**载荷是"接收者 / 容器的具体类型"而不是 `ValueSym` 的身份**：内建的签名随类型而变（`Vec<i32>::push` 收 `i32`、`Vec<bool>::push` 收 `bool`），把它算成一个**函数** `Builtin::sig(&self, tys) -> FnSig` 就够，不必逐个类型各存一份。`recv` 为空 = 关联函数（`new`）或自由函数（`println_i32`），点号形态永不匹配它。**`sig` 是内建签名唯一的出处**，调用点（`Call` 的路径形态与 `Method` 的点号形态）都不再自己拼接收者与形参。
+**往作用域里插名字、撞名就报错的入口只有 `declare_type` / `declare_value` 两个**（`let` 与形参不走它们——它们的绑定在初始式走完之后才可见）。**四条由负例钉死的纪律**：① **struct 名不进 `values`** ⇒ `struct Same` 与 `fn Same` 共存，而 `S(1)` 是"未解析的值名"；② **`let` 的绑定在初始式之后才可见**，否则 `let x = x;` 会拿到自己；③ **`self` 走普通作用域绑定**（`ValueSym::Local(BindingId::Recv(item))`）——`cur_self` 只管 `Self`，impl 常量求值 / 无接收者的关联函数 / 根函数三种情况都没有这条绑定，查不到即报错；④ **保护名只填根作用域、只填各自那张表**——`i32`/`u32`/`isize`/`usize`/`bool` 进 `types`，三个内建 I/O 进 `values`，局部绑定**不查**保护名（`let Vec = …;` 合法）。四个 derive 名（`Copy`/`Clone`/`PartialEq`/`Eq`）**故意不登记**：把它们当 struct 名用是 UB，按"UB 从简"处理（[`spec-mapping.md`](spec-mapping.md) §4）。
 
-**往上面两张表里插名字、撞名就报错的入口只有 `declare_type` / `declare_value` 两个**（`let` 与形参不走它们——它们的绑定在初始式走完之后才可见）。**四条由负例钉死的纪律**：① **struct 名不进 `values`** ⇒ `struct Same` 与 `fn Same` 共存，而 `S(1)` 是"未解析的值名"；② **`let` 的绑定在初始式之后才可见**（先走 `init` 再插绑定），否则 `let x = x;` 会拿到自己；③ **`self` 走普通作用域绑定**：`check_fn` 在有接收者时把 `self` 声明进作用域，值 `ValueSym::Local(BindingId::Recv(item))`（`self` 语义上就是第零个参数）；impl 常量求值 / 无接收者的关联函数 / 根函数三种情况都没有这条绑定，查不到即报错——`cur_self` 只管 `Self`；④ **保护名只填根作用域、只填各自那张表**——`i32`/`u32`/`isize`/`usize`/`bool` 进 `types`，三个内建 I/O 进 `values`，局部绑定**不查**保护名（`let Vec = …;` 合法）。四个 derive 名（`Copy`/`Clone`/`PartialEq`/`Eq`）**故意不登记**：把它们当 struct 名用是 UB，而我们选择"UB 从简"（`spec-mapping.md` §4）。
+**`BindingId` 的身份就是它的出生地**（定义见上）：没有计数器、没有 `new_binding`。**`ScopeId` 就是 `scopes` 的下标**；"块属于哪一层"不落表——作用域嵌套在 AST 里本来就看得见，`check_block` 进出时压弹即可。
 
-**`ScopeId` 就是 `scopes` 的下标**；"块 `b` 属于哪一层"不落表——作用域嵌套在 AST 里本来就看得见，`check_block` 进出时压弹即可（§1.2.3）。
+**sema 里唯一一处把 `Span` 变回文本的地方是 `Sema::text(&self, span) -> &'a str`**——它也是**名字比较的唯一场所**（§1.1 的分层规则）。⚠ **返回类型必须是 `&'a str`**（不能是 `&str`、不能做成 `Index`）：作用域表的键要活过对 `Sema` 的任何借用。**作用域表的键就是切出来的 `&'a str`**（按内容哈希，两个不同位置写的 `flag` 落到同一格）；名字**不另造 id 空间**。
 
-**sema 里唯一一处把 `Span` 变回文本的地方是 `Sema::text(&self, span) -> &'a str`**。⚠ **返回类型必须是 `&'a str`**（不能是 `&str`、不能做成 `Index`）：作用域表的键要活过对 `Sema` 的任何借用，写成 `Index` 会以 E0502 收场。**作用域表的键就是切出来的 `&'a str`**：`&str` 按内容哈希，两个不同位置写的 `flag` 落到同一格；名字**不另造 id 空间**——`TyId` 那种 id 是为**稠密索引**服务的，名字只是在几张表里查。
-
-**命名约定**：**`Ty` 系列（`TyId` / `TyKind` / `TyArena`）是 intern 之后的语义类型，`Type` 系列（`ast::TypeId` / `ast::TypeKind`）是源码里的语法类型**；sema 里引用语法节点**一律写限定名 `ast::TypeId`、绝不 `use` 进来**（混用是编译错误，限定名让"这行在说哪种 id"一眼可见）。`Tables` 的形状见 §1.2.3。**类型的宿主是 `TyArena`，与 `Tables` 并列**——lowering、printer、backend 都要按 `TyId` 稠密查**布局**（`Layout { size, align }`：占多少字节、按几字节对齐；后端算栈帧、lowering 算 `alloca` 大小与元素跨步都靠它）。
+**命名约定**：**`Ty` 系列（`TyId` / `TyKind` / `TyArena`）是 intern 之后的语义类型，`Type` 系列（`ast::TypeId` / `ast::TypeKind`）是源码里的语法类型**；sema 里引用语法节点**一律写限定名 `ast::TypeId`**（混用是编译错误）。**类型的宿主是 `TyArena`，与 `Tables` 并列**——lowering、printer、backend 都要按 `TyId` 稠密查**布局**（`Layout { size, align }`：占多少字节、按几字节对齐；后端算栈帧、lowering 算 `alloca` 大小与元素跨步都靠它）。`Tables` 的形状见 §1.2.3。
 
 ```rust
 pub struct TyId(pub usize);      // 与 ast::TypeId 是两码事：那是语法节点，这是语义类型
@@ -635,7 +666,7 @@ pub struct TyArena {
 }
 ```
 
-`StructDef.span` 与 `struct_ty` 的存在理由都是"手边只剩一个 id"：布局环要 span 才能报位置，`Self` 要换成一个 `TyId` 而 `structs` 里只有 `StructDef`。**`interner` 是类型去重的入口**：`intern(kind)` 先查表，命中返回已有的 `TyId`，没命中才 push 进 `kinds` 并记表 ⇒「两个类型相同」在整条流水线上就是「`TyId` 相等」。**自引用 struct 的顺序**：`struct A { next: Box<A> }` 解析字段时会再遇到 `A` ⇒ `TyKind::Struct(id)` 必须在字段解析**之前**就能 intern，字段表由 `finish_struct(id)` 事后填（§2.3.1「聚合先造壳、后填字段」）。**`derives` 是"声明出来的能力"，不是算出来的**：`declare_items` 造壳时就 insert 进集合，`insert` 返 `false` ⇒ 重复条目当场报 `DuplicateDerive`，所以表里存下来的天然是规范化的集合，之后"这个 struct 支不支持 `Clone`"就是一次 `contains`（判据落在 `capable`，见下）。**`struct_items`（`StructId → ItemId`）挂在 `Sema` 上、不在这张表里**（2a 自己 push，`new_struct` 与它必须成对出现）；**`TyArena::finish_struct` 与 `Sema::finish_structs` 只差一个 `s`**（前者装一张 struct 的字段，后者是第 3 步的驱动器）；**`ll_ty` 就是下文那张拼写表本身**，只服务 printer，别在别处另写一份。
+`StructDef.span` 与 `struct_ty` 的存在理由都是"手边只剩一个 id"：布局环要 span 才能报位置，`Self` 要换成一个 `TyId` 而 `structs` 里只有 `StructDef`。**`interner` 是类型去重的入口**：命中返回已有的 `TyId`，没命中才 push ⇒「两个类型相同」在整条流水线上就是「`TyId` 相等」。**自引用 struct 的顺序**：`struct A { next: Box<A> }` 解析字段时会再遇到 `A` ⇒ `TyKind::Struct(id)` 必须在字段解析**之前**就能 intern，字段表由 `finish_struct(id)` 事后填——**先造壳、后填字段分在两步**（造壳在 §2.3.1 第 2a 步、填字段在第 3 步）。**`derives` 是"声明出来的能力"**：造壳时 insert（重复条目当场报错），之后"支不支持 `Clone`"就是一次 `contains`（判据落在 `capable`）。**`struct_items`（`StructId → ItemId`）挂在 `Sema` 上、不在这张表里也不在 `Tables` 里**（2a 自己 push，与 `new_struct` 必须成对出现；只服务第 3 步，见 [`arch-phase2.md`](arch-phase2.md) #62）；**`ll_ty`（`TyKind → .ll`）就是下面**第一张**拼写表本身**，只服务 printer——`IrTy → .ll` 那第二张挂在 `IrTy` 上（`ir/mod.rs`）。别在别处另写一份。
 
 **`TyArena` 上的操作**（它不认识 AST；错误自己报，span 取自 `StructDef`）：
 
@@ -644,13 +675,13 @@ pub struct TyArena {
 | `intern(kind) -> TyId` | 去重入口；未命中时推 `kinds` **并**给 `layouts` 补一个 `None`（两张表必须永远同长） |
 | `new_struct(name, span, derives) -> (StructId, TyId)` | **造壳**：`fields` / `offsets` 先留空 ⇒ 推 `structs` ⇒ intern 出 `TyKind::Struct(id)` ⇒ 记进 `struct_ty`、给 `visiting` 推一个 `White` |
 | `finish_struct(id, fields)` | **往 `StructDef.fields` 里装东西的唯一入口**（装**一张** struct） |
-| `capable(ty, d: Derive) -> bool` | **能力谓词**：这个类型够不够格 `Copy` / `Clone` / `PartialEq` / `Eq`。**struct 只看它自己声明没声明、不往字段里递归** ⇒ 递归类型（`struct Node { children: Vec<Node> }`）天然终止。三处共用：内建 `clone` 的可用性（§1.2.3 的方法查找）、需求侧（`==` 要 `PartialEq`、`[e; N>1]` 要 `Copy`）、声明侧（逐字段查） |
+| `capable(ty, d: Derive) -> bool` | **能力谓词**：这个类型够不够格 `Copy` / `Clone` / `PartialEq` / `Eq`。**struct 只看它自己声明没声明、不往字段里递归** ⇒ 递归类型（`struct Node { children: Vec<Node> }`）天然终止。三处共用：内建 `clone` 的可用性、需求侧（`==` 要 `PartialEq`、`[e; N>1]` 要 `Copy`）、声明侧（逐字段查） |
 | `struct_ty(id) -> TyId` | 取 `struct_ty[id]`；`Self` 要换成 `TyId` 时用它 |
 | `layout_of(ty) -> Result<Layout, SemError>` | 下表；布局环在这里报 |
 | `is_scalar(ty) -> bool` | 规格：`size != 0 && !matches!(kind, Array \| Struct \| Vec)`；mem2reg 的 `is_promotable` 与后端的"一个字还是 N 字节"开关 |
-| `coerce(from, to) -> Option<Coercion>` | 一对类型的隐式转换判据（允许清单见 [`spec-mapping.md`](spec-mapping.md) §7.3）；`None` = 不允许。六个值就是 lowering 要发的动作（`Coercion` 在 `tables.rs`；`AutoRef` / `AutoRefMut` 由点号调用自己记在接收者身上，见 §1.2.3） |
-| `derefs_to(cur, target, mutable_path) -> bool` | `coerce` 的帮手：`cur` 沿内置解引用（`&U` / `&mut U` / `Box<U>` → `U`）能否走到 `target`；`mutable_path` ⇒ 路径上不许出现共享引用（`&mut S` → `&mut T` 的要求） |
-| `lub(tys) -> Option<(TyId, Vec<Option<Coercion>>)>` | 一组结果的公共类型（三步算法见 [`spec-mapping.md`](spec-mapping.md) §7.3）；全 `!` ⇒ `Never`，空输入 ⇒ `None`（唯一还活着的 `None` 来源）。换目标那一支要连"之前每个结果"一起验；末尾给**每个**输入回传它要做的调整——`!` 不参与挑目标，但它自己照样被写到公共类型上（与出口对 `!` 的口径一致），本来就同型的槽给 `None`。`Array` / `If` / `Loop` 三个臂拿到后据此回填那几个表达式已写下的 `ty_id` / `coercion`（`&mut T → &T` 是零指令，但表里得是最终类型） |
+| `coerce(from, to) -> Option<Coercion>` | 一对类型的隐式转换判据（允许清单见 [`spec-mapping.md`](spec-mapping.md) §7.3）；`None` = 不允许。六个值就是 lowering 要发的动作（`Coercion` 在 `tables.rs`；`AutoRef` / `AutoRefMut` 由点号调用记在接收者身上，见 §1.2.3） |
+| `derefs_to(cur, target, mutable_path) -> bool` | `coerce` 的帮手：`cur` 沿内置解引用（`&U` / `&mut U` / `Box<U>` → `U`）能否走到 `target`；`mutable_path` ⇒ 路径上不许出现共享引用 |
+| `lub(tys) -> Option<(TyId, Vec<Option<Coercion>>)>` | 一组结果的公共类型（三步算法见 [`spec-mapping.md`](spec-mapping.md) §7.3）；全 `!` ⇒ `Never`，空输入 ⇒ `None`。末尾给**每个**输入回传它要做的调整，`Array` / `If` / `Loop` 三个臂回填到**产出该值的表达式节点自己**身上（§1.2.3） |
 
 **布局怎么算**（`layout_of`，与规范参考表逐条一致）：
 
@@ -664,17 +695,15 @@ pub struct TyArena {
 | `Array { elem, n }` | `elem.size * n` / `elem.align` |
 | `Struct(s)` | 按声明顺序：每字段先 `off = round_up(off, align)` 再 `off += size`；总 size 向上取整到各字段最大对齐，align = 各字段最大对齐 |
 
-**环检测就是那个三态 `visiting` 数组**（三色 DFS）：`White` = 没进过 ⇒ 标成 `Gray` 再往下递归；`Gray` = **正在这一条递归链上** ⇒ 报布局环 `SemError`（它就是"字段类型包含了自己"）；`Black` = 算完了、`layouts[ty]` 里有结果 ⇒ 直接返回缓存。**两态不够**：菱形依赖（`struct A { p: B, q: B }` 里 `B` 会被走两次）与真环必须分开，"进过/没进过"两态分不开——误拒合法程序或退化成指数重算。`visiting` 按 **`StructId`** 索引（不是 `TyId`）：要标色的只有 struct，因为 `layout_of` 的递归边只有 `Struct → fields` 与 `Array → elem` 两条，要成环必经某张 struct 字段表（数组是纯直通，它自己的"算过没有"只记在 `layouts` 里）。
+**环检测就是那个三态 `visiting` 数组**（三色 DFS，按 `StructId` 索引）：`White` = 没进过 ⇒ 标成 `Gray` 再往下递归；`Gray` = **正在这一条递归链上** ⇒ 报布局环 `SemError`；`Black` = 算完了、`layouts[ty]` 里有缓存。⚠ **两态不够**：菱形依赖（`struct A { p: B, q: B }` 里 `B` 会被走两次）与真环必须分开，否则误拒合法程序或退化成指数重算。**`Box` / `Vec` 永不递归进自己的参数**，这是唯二能打断布局环的东西；**内联数组不能破环**，**外层套个容器也救不了内层非法的声明**。**算一次、缓存在 `TyArena` 里**；**消费它的四处**：lowering 要 `alloca` 大小 / 元素跨步 / `memcpy` 长度 / `__rx_alloc` 的 size 与 align；后端要栈帧与 load-store 宽度。（完整推导见 [`arch-phase2.md`](arch-phase2.md) §2.2.1。）
 
-**`Box`/`Vec` 永不递归进自己的参数**（`layout_of` 表里那两行就是全部），这是唯二能打断布局环的东西；**内联数组不能破环**，**外层套个容器也救不了内层非法的声明**（`struct Bad { next: Bad }` 就算谁也没用到 `Bad` 也已经非法）。环报在**布局环检查**那一步，不在 lowering 报。**算一次、缓存在 `TyArena` 里**：`layouts` 与 `kinds` 同序同长，字段偏移存在 `StructDef.offsets`。**消费它的四处**：lowering 要 `alloca` 大小 / 元素跨步 / `memcpy` 长度 / `__rx_alloc` 的 size 与 align；后端要栈帧与 load-store 宽度。**`StructDef` 的两个 Vec 各有人读**：`gep %struct.S, ptr %p, i32 0, i32 k` 的 `k` 是 `fields` 的下标、`memcpy` 长度与栈帧取 `Layout.size`、printer 打 `%struct.S = type {...}` 也按 `fields` 的顺序。
-
-**LLVM 侧的拼写表**——`TyKind` 与 `.ll` 里那个类型怎么互相翻译。**两个消费者**：printer（发 `%struct.S = type {...}`、函数签名、`alloca` 的类型）与 backend（决定一个类型占几个字节、按什么宽度 load/store）。
+**LLVM 侧的拼写表有两张**：`TyKind → .ll`（下表，**只服务聚合**——`%struct.S` 的字段、`Alloca(TyId)` 的内容、`Aggregate(TyId)` 的展开，聚合的形状只有源码类型知道）与 `IrTy → .ll`（本节末尾，值 / 常量 / 全局 / 签名都用它）。**两个消费者**：printer（发 `%struct.S = type {...}`、函数签名、`alloca` 的类型）与 backend（决定一个类型占几个字节、按什么宽度 load/store）。
 
 | `TyKind` | `.ll` 拼写 | 备注 |
 |---|---|---|
 | `I32` `U32` `Isize` `Usize` | `i32` | 四者同一个 LLVM 类型 ⇒ `as` 的整数那一支零指令 |
 | `Bool` | `i1` | 存储 1 字节 / align 1。**存进去的只许是 0/1**——来源只有 `icmp` 与 `zext`，天然满足 |
-| `Unit` | `{}`（聚合内）/ `void`（签名） | 0B/1；`let x: ()` **不发 alloca** |
+| `Unit` | `{}`（聚合内）/ `void`（签名） | 0B/1；`let x: ()` 是**零尺寸绑定**，按 UB 从简处理（[`spec-mapping.md`](spec-mapping.md) §4）⇒ **不发 alloca**、什么都不做 |
 | `Never` | `void`（签名位置） | 值位置不出现 |
 | `Ref { .. }` | `ptr` | 可变性是源码概念，运行期不携带 |
 | `Boxed(_)` | `ptr` | |
@@ -682,10 +711,28 @@ pub struct TyArena {
 | `Array { elem, len }` | `[<len> x <elem_ll_ty>]` | 不需要具名类型 |
 | `Struct(s)` | `%struct.<源码名>` | clang 自己的习惯；前缀同时避开与用户 `struct Vec` 撞名（那是 UB） |
 
-⚠ **`%struct.S` 用 LLVM 的默认布局规则**（声明顺序、第一个满足对齐的偏移、大小向上取整到对齐、`i1` 存储 1 字节）——与规范参考表逐字节相同，也与 clang 读到的那份 `type` 定义逐字节相同 ⇒ `gep %struct.S, ptr %p, i32 0, i32 k` 在 clang 路径与自写后端上含义一致。
+⚠ **`%struct.S` 用 LLVM 的默认布局规则，与规范参考表逐字节相同** ⇒ `gep %struct.S, ptr %p, i32 0, i32 k` 在 clang 路径与自写后端上含义一致。**聚合常量**（`ConstKind::Aggregate`，类型由 `Const.ty` 给）用 struct 自己的字段表、**手工不加 padding**（padding 由 LLVM 按同一张表补）；**常量不是 `Value`**，所以它的 `IrTy` 可以是 `Aggregate` / `Bytes`（不变式 3 只管 `Value`）。
 
-**聚合常量**（`ConstKind::Aggregate`，类型由 `Const.ty` 给）用 struct 自己的字段表、**手工不加 padding**——padding 由 LLVM 按同一张表补。这类指令里的**常量不是 `Value`**（§2.2.2），所以不受"`Value.ty` 恒标量"约束。
+**IR 的类型是另一套：`IrTy`**（`ir/mod.rs`），与 `TyArena` 里的源码类型分开——**IR 不再往 `TyArena` 里 intern 任何东西**。
+
+| `IrTy` | `.ll` 拼写 | 谁填它 |
+|---|---|---|
+| `Void` | `void` | 签名位置的返回类型——`-> ()`、`-> !`、**聚合返回**三者都落这里（聚合的真返回类型记在 `Function.sret` 上） |
+| `I1` | `i1` | `bool` |
+| `I32` | `i32` | `i32` / `u32` / `isize` / `usize` 四合一 |
+| `Ptr(TyId)` | `ptr` | 一切地址：`&T` / `&mut T` / `Box<T>`、`alloca` 的槽、sret 槽、聚合形参、`Gep` 的结果；**ABI 声明里的裸 `ptr`**（`printf`/`malloc`/`memcpy`）pointee 填 `unit` 占位——声明处本就不知道指向什么 |
+| `Bytes(n)` | `[n x i8]` | 格式串全局的内容（源码类型系统写不出 8 位整数） |
+| `Aggregate(TyId)` | 按上面的 `TyKind` 表展开 | 常量与全局的聚合内容 |
+
+**它是 `Copy` 的、没有 arena、没有 interner**——LLVM 侧的机器类型就这么几个。**pointee 用 `TyId`**：指着什么是个程序类型，算布局、算步进还要问 `TyArena`；不透明 `ptr` 的 pointee 不进 `.ll`，只服务后端（宽度）与 pass。
+
+**翻译只有两个函数**（都挂在 `IrTy` 上，`ir/mod.rs`）：`IrTy::of(tys, ty)` 给"一个值"——`bool → I1`、四种整数 → `I32`、`()`/`!` → `Void`、`&T`/`&mut T`/`Box<T>` → `Ptr(inner)`、聚合 → `Aggregate(ty)`；`IrTy::param(tys, ty)` 给形参与槽位——是聚合就落成 `Ptr(ty)`（传地址，见 [`arch-phase2.md`](arch-phase2.md) 的聚合实参约定），否则同 `of`。⚠ **零尺寸形参（`fn f(x: ())`）不归它管**：`()` 只在**结果**位置合法，形参位是 UB（[`spec-mapping.md`](spec-mapping.md) §4 的"单位结果例外之外的零尺寸数据"）⇒ 不进任何测试，`param` 不为它做特殊安排。**`Alloca(TyId)` / `Gep.pointee` / `GepStep.ty` / `sret` 保持 `TyId`**：布局与步进要的正是源码类型。
+
+⚠ **"不加 `TyKind::Ptr`"（[#61](arch-phase2.md)）与本节不冲突**：那条说的是**不动 `TyKind`**（源码类型集保持封闭），本条说的是 **IR 有自己的类型空间**。本节此前那张"每个 `ptr` 位点用哪个现成变体"的表由 `IrTy::Ptr` 取代——位点不再需要各自挑变体了（[#63](arch-phase2.md)）。
+
 #### 2.2.2 IR：Module / Function / BasicBlock / Inst / Value
+
+`Module` 握着类型 arena 与三个数据 arena（函数 / 全局 / 常量）；函数里装着块，块里装着指令，指令的操作数是 `ValueId`——**形状与 LLVM 同构，拼写只在 printer 一处迁就 clang**。
 
 ```rust
 // ir/ids.rs —— 每个 arena 一个具体新类型，互不相通（同 ast.rs 的做法）
@@ -697,57 +744,63 @@ pub struct ConstId(pub usize);
 pub struct GlobalId(pub usize);
 
 // ir/module.rs。triple / data_layout 是**发给 clang 的目标说明**（不参与我们的任何算法），
-// 写在 .ll 文件头上，取值必须逐字如上
+// printer 把它们当常量写在 .ll 文件头上，不进 Module
 pub struct Module {
-    pub triple:      &'static str,   // "riscv32-unknown-none-elf"
-    pub data_layout: &'static str,   // "e-m:e-p:32:32-i64:64-n32-S128"
     pub tys:         TyArena,        // ★ 从 Checked 移进来的（§2.1）：lowering 之后只读
     pub funcs:       Vec<Function>,  // define 与 declare 同住（declare 的 blocks 为空）
-    pub globals:     Vec<Global>,    // 字符串字面量（@.fmt_int 这类）
+    pub globals:     Vec<Global>,    // 私有全局：内建包装的格式串（@.fmt_int 这类；Rx 没有字符串字面量）
     pub consts:      Vec<Const>,     // 标量常量与聚合常量（zeroinitializer 等）
+    pub struct_tys:  Vec<StructId>,  // printer 要写的 struct：依赖后序，由 IR 构造器顺手登记（只增不减）
 }
 
-pub struct Global {                    // 有地址的东西：字符串字面量（@.fmt_int 这类）
+pub struct Global {                    // 有地址的东西：私有全局（@.fmt_int 这类格式串）
     pub name:    String,               // ★ 符号名，不是源码文本：谁铸的名字谁存（IR 里没有 src 可切）
-    pub ty:      TyId,                 // 指向的内容类型；数组字面量这里是 [u8; N]
+    pub ty:      IrTy,                 // 内容类型；格式串这里是 IrTy::Bytes(N)
     pub init:    ConstId,              // 初值：指向 consts 里的一个聚合常量
     pub linkage: Linkage,
 }
 
 pub struct Const {                     // 没有地址的东西：能被任意多条指令直接当操作数用
     pub kind: ConstKind,
-    pub ty:   TyId,
+    pub ty:   IrTy,                    // ★ 同上：IR 的机器类型，不是源码的 TyId
 }
 
 pub enum ConstKind {
     Int(i64),                          // 收所有整数类型与 bool，按 ty 截断/重解释（i32/u32/isize/usize 都是 4B）
     Zero,                              // zeroinitializer：聚合（尤其大数组）的全零初值，不必逐元素展开
+    Null,                              // 空指针：类型必须是 IrTy::Ptr(_)；Vec 的 data 初值就是它
     Aggregate(Vec<ConstId>),           // 逐元素的聚合常量（数组、struct）
-    Undef,                             // 规范允许"未初始化处读出任意值"（UB，从简处理）
+    Bytes(Vec<u8>),                    // 字节串（格式串）；类型恒为 IrTy::Bytes(len)，逐字节写进 .ll
 }
 
 pub enum Linkage {
-    External,   // 别处也能看见：我们要调 __rx_print_int / printf，自己不定义
-    Internal,   // 本模块私有，但要有正常符号名：__rx_source_main（给 C 运行时从外部起跳）
-    Private,    // 内部临时量，连符号名都不该外泄：@.fmt_int 这类字符串字面量
+    External,   // 别处也能看见：REIMU libc 提供的 printf / malloc，我们只 declare
+    Internal,   // 本模块私有，但要有正常符号名：__rx.main（给 C 运行时从外部起跳）
+    Private,    // 内部临时量，连符号名都不该外泄：@.fmt_int 这类格式串
 }
 ```
 
-⇒ `globals` 与 `consts` 的分界是**有没有地址**：`@.fmt_int` 出现在 `.ll` 的全局区、打印成一个符号名，`42` 只出现在某个操作数位置上（聚合常量还得能直接当 `store` / `memcpy` 的源——否则 `[0; 100]` 要先物化进内存，凭空多出 100 条指令）。**`Global` 有 `Linkage` 而 `Const` 没有**：链接属性是**符号**的属性。三个变体都必须区分：`Private` 表达"不许被外部看见"，否则 `@.fmt_int` 会在链接期与别人的同名符号撞车——两边都合法、都编过、链起来随机错。
+**下面四个结构里的类型字段一律是 `IrTy`**（§2.2.1 末尾）：`Global.ty` / `Const.ty` / `Value.ty` / `Function.ret`。但 `IrTy` 自己有两支装着 `TyId`（`Ptr(TyId)` / `Aggregate(TyId)`），再加上"只要布局与形状"的那三处——`Alloca(TyId)`（开多大）、`Gep.pointee` + `GepStep.ty`（怎么跨步）、`Function.sret`（返回槽里装的是什么）——**全模块一共六个 `TyId` 位点**；这几处留 `TyId` 不是漏改，是它们真的需要源码类型。
+
+⚠ **`tys` 住在 `Module` 里服务的就是这六个位点**：`TyId` 是个下标，离开 `TyArena` 就没有含义（`5` 只是"第 5 个类型"）⇒ 凡是被 `Module` 用 `TyId` 指着的 arena，都**必须能从 `Module` 走到**。它是随 `Checked` 一起搬进来、**由 `Module` 持有**的（`program` 里那句 `Module::new(ck.tys)` 是一次所有权转移，不是借用），所以下游（printer / 后端 / `verify`）拿到一个 `&Module` 就够，不必再配第二个参数——接口上因此只出现 `IrTy`，`TyArena` 只剩 `ir/mod.rs` 自己在用。要构造 `IrTy` 的地方走 `Module` 上的 `&self` 包装（`ty_of` / `param_ty`），`LowerCtx` 里不出现 `tys` 这个名字。
+
+⇒ `globals` 与 `consts` 的分界是**有没有地址**：`@.fmt_int` 出现在 `.ll` 的全局区、打印成一个符号名，`42` 只出现在某个操作数位置上（聚合常量还得能直接当 `store` / `memcpy` 的源，否则 `[0; 100]` 要先物化进内存）。**格式串是两者叠在一起**：`ConstKind::Bytes` 只是初值（`[N x i8]` 的比特）；`printf` 的形参是 `ptr`，而 LLVM 没有“取字面量地址”的操作数 ⇒ 必须再包一个 `Global`，用它打印出的符号地址（`@.fmt_int`，操作数类型 `ptr`）去调用。**`Global` 有 `Linkage` 而 `Const` 没有**：链接属性是**符号**的属性；三个变体都必须区分（`Private` 表达"不许被外部看见"，否则 `@.fmt_int` 会在链接期与别人的同名符号撞车——两边都合法、都编过、链起来随机错）。
+
+**`Const` 那两个字段分工不同，不是一份冗余**：`kind` 是**哪些比特**、`ty` 是**这些比特怎么解释、占多大**，两者正交——`Int(1)` 挂 `I1` 是 `true`、挂 `I32` 是 `1`，所以谁都能推不出谁（`Zero` 的 payload 是空的，它的全部信息就是 `ty`；`Aggregate` 的元素个数与各元素类型也全在 `ty` 指着的源码类型里）。⇒ 真正冗余的只有三处：`Bytes(v)` 的长度 vs `Bytes(n)` 的 n、`Aggregate(elems)` 的元素数 vs `ty` 的形状、`Int` 挂 `I1` 时只许 0/1；它们和 `Inst.result` ↔ `ValueKind::Inst` 是同一类账——**构造点唯一（`const_int` / `const_null` / `global_str`；`Zero` 待数组零初值落地时补一个构造点）加一条 verifier 不变式**就够（§2.3.4 不变式 8），不必把类型折进 `kind`：折进去是让**每个读点**多一层解构，去防一个**只在三个构造点**能犯的错。**`Const` 与 `Value` 的形状刻意同构**（`{ kind, ty }`）——两边都是"怎么来的 + 是什么机器类型"，printer 与后端对它们的处理路径因此一模一样（`ValueKind::Const(id)` 就是"转去查 `consts[id]`"）。
 
 ```rust
 pub struct Function {
     pub name:    String,          // ★ 符号名就该是 String —— IR 没有 src 可切
     pub linkage: Linkage,
-    pub ret:     TyId,            // 源码返回类型；() 如实记
-    pub sret:    Option<TyId>,    // Some(T) ⇒ params[0] 是调用者给的返回槽地址（聚合返回）
+    pub ret:     IrTy,            // 签名位置的返回类型：() / ! 都是 Void，聚合也是 Void（真返回类型见 sret）
+    pub sret:    Option<TyId>,    // Some(T) ⇒ params[0] 是调用者给的返回槽地址（聚合返回）；★ 这里要的是源码类型
     pub var_args: bool,           // 只为 declare printf / scanf
     pub params:  Vec<ValueId>,    // ★ 形参自己就是 Value（SSA 的入口），不是槽
     pub blocks:  Vec<BlockId>,    // blocks[0] = entry；空 ⇒ 这是 declare
     pub insts:   Vec<Inst>,       // ★ 扁平 arena
     pub values:  Vec<Value>,      // ★ 扁平 arena，与 use_def 同序同长
     pub use_def: Vec<Vec<Use>>,   // ★ 派生但常驻：DCE 的不动点里要反复查
-    pub span:    Span,
+    pub span:    Span,            // 函数名那一处；`wrap_c_main` 与 `end_fn` 抄它（§2.3.2 的 span 表）
 }
 
 pub struct BasicBlock {
@@ -758,25 +811,25 @@ pub struct BasicBlock {
 }
 
 pub enum Terminator {
-    Unreachable,                                            // 占位 + 源码意义的 unreachable
+    Unreachable,                                            // 建壳时的占位；也当真：封口后剩下的语句、`!` 类型的函数尾（§2.3.2 三）
     Ret(Option<ValueId>),                                   // None ⇒ ret void
     Br(BlockId),
     CondBr { cond: ValueId, then_bb: BlockId, else_bb: BlockId },
 }
 ```
 
-**`Terminator` 是独立字段、不是一种 `InstKind`**：「每个块恰好一个终结指令」变成**类型事实**，`successors()` 五行写完，不用 `last()` + `unwrap()`。**块的构造协议**：「占位」指**目标块已经作为一个空壳存在**，不是 id 为 `None`——`f.new_block()` 立刻 push 一个 `term: Unreachable` 的块并返回合法 `BlockId`，`br` 可以在目标块还没内容时就点名它，写完调 `f.finish_block(b, term)` 覆盖；函数收尾 `debug_assert` 一遍没有占位漏网 ⇒ 全文见不到 `Option<BlockId>`。Rx 没有 `match` ⇒ 不需要 `switch`。**`Function.span` / `BasicBlock.span` 留着**（`Inst` 也有一个同名的）：函数与块的边界在源码里有位置——① 后端与 pass 报错能指回源码；② pass 新造的块/指令抄来源的 span（内联抄调用点、mem2reg 的 φ 抄被替换的 `store`），第①条才在优化之后依然成立。**不存更多**：变量名、语句边界一概不进 IR（那些在 `Tables` 里）。
+**`Terminator` 是独立字段、不是一种 `InstKind`**：「每个块恰好一个终结指令」变成**类型事实**，`successors()` 五行写完，不用 `last()` + `unwrap()`。**块的构造协议**：「占位」指**目标块已经作为一个空壳存在**，不是 id 为 `None`——`f.new_block()` 立刻 push 一个 `term: Unreachable` 的块并返回合法 `BlockId`，`br` 可以在目标块还没内容时就点名它，写完调 `f.finish_block(b, term)` 覆盖 ⇒ **IR 里见不到 `Option<BlockId>`**（跳转目标恒是一个已经存在的块）。唯一那个 `Option<BlockId>` 是 lowering 的落笔点 `cur`（§2.3.2 三）：它的 `None` 读作"现在没地方写"，与"某个跳转目标为空"不是一回事。Rx 没有 `match` ⇒ 不需要 `switch`。**`Function.span` / `BasicBlock.span` 留着**（`Inst` 也有一个同名的）：函数与块的边界在源码里有位置——只服务 `verify` / pass / 后端**断言**的定位（用户可见的错误到 sema 为止，`.ll` 里也不带源码位置），pass 新造的块/指令抄来源的 span。**不存更多**：变量名、语句边界一概不进 IR（那些在 `Tables` 里）。
 
 ```rust
 pub struct Inst {
     pub kind:   InstKind,
     pub result: Option<ValueId>,   // 无结果的指令（store / memcpy / void call）是 None
-    pub span:   Span,              // 诊断与 dump；pass 新造的指令抄来源指令的 span
+    pub span:   Span,              // 断言定位与 dump；pass 新造的指令抄来源指令的 span
 }
 
 pub struct Value {
     pub kind: ValueKind,
-    pub ty:   TyId,                // ★ 恒为标量类型（§2.3.4 不变式 3）
+    pub ty:   IrTy,                // ★ 只许 Void / I1 / I32 / Ptr(_)：聚合只住内存（§2.3.4 不变式 3）
 }
 
 pub enum ValueKind {
@@ -785,12 +838,30 @@ pub enum ValueKind {
     Const(ConstId),
     Global(GlobalId),                    // 全局地址
     Func(FuncId),                        // 函数地址（间接调用 / 函数作值）
-    Undef,
 }
 
 /// 使用点：use_def[v] = 所有用到 v 的位置
 pub struct Use { pub inst: InstId, pub operand: u32 }
 
+```
+
+⚠ **`Inst.result` 与 `ValueKind::Inst` 互指，这不是循环引用**：两边都是 `usize` 的新类型（`Copy`），环只存在于**编号**里——两个 arena 是并列的两个 `Vec`，Rust 的所有权与借用根本看不见这条环。用 `Box` / `&` 直接互指才真写不出来（那时得 `Rc<RefCell<…>>` 或 `Weak`），arena + id 正是为避开这件事而存在的。代价是这份**冗余**要维护（两个方向都有读者，见下），规矩只有一条：**写入点唯一**——`Inst.result` 只在 `emit` / `emit_void` 里被落下（§2.3.2 四），别处只读；`verify()` 的不变式 1 就是照它查的。⚠ 两个方向的**形状不对称**：`Inst.result` 是 `Option`（`Store` / `Memcpy` / 返回 `void` 的调用没有结果），而 `ValueKind::Inst` 这一支只在有结果时出现 ⇒ "值 → 它的定义指令"是全的，"指令 → 它的结果值"是部分的。**建一条有结果的指令时顺序被卡住**：`ValueKind::Inst` 要 `InstId`，所以只能 先建 `Inst`（`result: None`）→ 拿到 `InstId` → 造 `Value` → **回填** `result`——这三步由 `emit` 一处包掉。
+
+**为什么操作数是 `ValueId`、而 `ValueKind` 里没有"表达式"**：**IR 里没有"表达式"这个概念**。表达式是 AST 层的对象（`BinOp { lhs: ExprId, rhs: ExprId }`），它表达的是"这个子计算**还没算**"；到 IR 这一层求值顺序已经定死、每个中间结果都已经算过**并有了名字**——操作数不是"要做的计算"，是一个现成结果，指令只负责读它（这就是 SSA）。源码表达式 → `ValueId` 的对应由 lowering 里那个 `lower_value(e) -> Option<ValueId>` **函数**当场算出来（§2.3.2），**跑完即弃、不作为字段留在 IR 里**；要指回源码有 `Inst.span`。⚠ 这条对应**不是一一映射**，所以也存不下：`ValueId` 是**结果的**编号、不是表达式的编号——一个表达式可能发 0 条、1 条或多条指令。多个表达式可以是同一个值（`&x` 写两遍、`&mut x` 配 `&T` 位点，都降成 `x` 那条 `alloca` 的结果；`1` 与 `(1)` 是同一个常量）；一个表达式也可以是多个值（`p.x` 降成 `Gep` + `Load` 两条、各有自己的结果）。`ValueKind` 回答的不是"我是哪个表达式"，是"**我从哪来**"。
+
+**谁在问这个 `kind`**——凡是把 `ValueId` 当**操作数**消费的地方，问的都是"它在文本 / 机器里**叫什么、定义在哪**"（要问"它来自哪个表达式"的地方一个也没有，那件事查不到、也不该存）：
+
+| 谁来问 | 五种来源各自的答案 |
+|---|---|
+| printer（§2.2.4） | `Inst` / `Param` 进函数内的本地编号表（形参按 `index` 排在最前）；`Const` 打内联字面量、`Global` / `Func` 打 `@名` |
+| 后端（阶段三） | `Const` ⇒ 立即数；`Param` ⇒ 入口从 `a0…` 搬进来；`Global` / `Func` ⇒ `la` 取地址；`Inst` ⇒ 它在定义处分配到的寄存器 / 栈槽——**"是不是指令算出来的"就等于"它有没有一个定义点可供分配"** |
+| mem2reg / DCE（§2.3.3） | 提升谁：`Inst(id)` 里 `insts[id]` 是 `Alloca` 的那些；改写用点、判"结果没人用"都走 `use_def[v]` |
+| `verify()`（§2.3.4） | 不变式 1（`inst.result` 与 `ValueKind::Inst` 互相一致）与 7（`use_def` 与 `Inst::operands()` 一致）就是照它查的 |
+| 开发期断言 / dump | `Inst(id)` ⇒ `insts[id].span`（§2.2.2：span 只服务开发期） |
+
+⇒ 一句话：**`Value` 是"一个算好的结果"的统一编号，`kind` 是"这个名字该怎么写、它的定义在哪儿"的答案**；删掉它，上面这五个读者就各要重建一遍同样的五分支——而它同时还是"`Value` 必须独立成 arena"的理由本身（[`arch-phase2.md`](arch-phase2.md) §2.2.2：形参 / 常量 / 全局**压根不由指令定义**）。
+
+```rust
 pub enum InstKind {
     Nop,                                                    // 墓碑：删掉的指令（见下）
     Phi   { incomings: Vec<(ValueId, BlockId)> },
@@ -806,7 +877,7 @@ pub enum InstKind {
     Call  { callee: Callee, args: Vec<ValueId> },
 }
 
-pub enum Callee { Direct(FuncId), Indirect(ValueId) }
+pub enum Callee { Direct(FuncId), Indirect(ValueId) }        // Indirect 在 Rx 里发不出来（callee 只认 Fn / Builtin），留着是为了 Callee 这个位置与 LLVM 同构
 pub enum GepIndex { Const(u32), Value(ValueId) }
 pub struct GepStep { pub ty: TyId, pub index: GepIndex }   // 与 LLVM 同构：ty 定跨步，index 定偏移
 pub enum MemLen { Const(u32), Value(ValueId) }             // 静态聚合复制与 Vec 增长的动态复制共用一支
@@ -826,13 +897,172 @@ pub enum IntPred {                    // 10 个：LLVM 整数比较谓词，一�
 }
 ```
 
-**`Bin` 一个变体装 13 个运算符、不铺成 13 个变体**：它们的形状完全一样（两个值操作数、一个值结果、没有别的字段），而 IR 里绝大多数代码只关心**形状**，要按 op 分支的只有 printer 与后端指令选择两处查表。**指令集里有两处刻意的缺席**：没有 `Bitcast`（LLVM 22 只认不透明指针 ⇒ `&mut T → &T` 与 `Box` 解引用**编译成零条指令**）、没有整数转换指令（四种整数类型都映射到 LLVM `i32` ⇒ `x as u32` 只是类型层面的，只有 `bool as i32` 要发一条 `zext`；`Trunc`/`SExt`/`PtrToInt`/`IntToPtr` 整个从设计里消失）。**`align` 是算出来的，不是存的**：加载类型取 `values[result].ty`、对齐取 `tys.layout(该类型).align`，少一个要同步的冗余字段。
+**`Bin` 一个变体装 13 个运算符、不铺成 13 个变体**：它们的形状完全一样（两个值操作数、一个值结果），而 IR 里绝大多数代码只关心**形状**；需要按 op 分支的只有 printer 与后端指令选择两处查表。**`Div` 拆成 `SDiv`/`UDiv`**、**一元 `Un` 留着**（RV32 有 `sub rd, x0, rs` 与 `xori rd, rs, -1` 各一条，后端一对一；printer 负责展开成 LLVM 的两操作数写法）。**指令集里有两处刻意的缺席**：没有 `Bitcast`（LLVM 22 只认不透明指针 ⇒ `&mut T → &T` 与 `Box` 解引用**编译成零条指令**）、没有整数转换指令（**四种整数类型都是 32 位** ⇒ `x as u32` 保留位模式、只是重解释符号性，零指令；`trunc` 要"更宽的源"、`sext` 要"更窄的**有符号**源"，两个都没机会出现。只有 `bool as i32` 要发一条 **`zext`**——规范原话是 *False becomes 0 and true becomes 1*，那是零扩展；符号扩展会把 `true` 变成 `-1`）。**`align` 是算出来的，不是存的**：加载类型取 `values[result].ty`，对齐取**那个 `IrTy` 自己的对齐**——`I1` 1 字节、`I32` 与 `Ptr` 4 字节（机器类型一共就这么几种，`TyArena` 不必出场；会被 load/store 的也只有这几种）。
 
-**指令住在一个扁平 arena 里**（`Function.insts: Vec<Inst>` 扁平，`BasicBlock.insts: Vec<InstId>` 只管顺序）：mem2reg 与 DCE 都要**攥住 `InstId`**（rename 阶段手里握着被替换的 `store`，DCE 的工作表是 `Vec<InstId>`），而"每块一个 `Vec<Inst>`"下一条指令只是 `(BlockId, usize)`，一次 `Vec::remove(i)` 就让该块后续指令的位置全部失效。代价：删除留墓碑（`InstKind::Nop`，`result: None`），printer 跳过它，直到最后可选的压缩 pass 回收。
+**每个 `InstKind` 对应哪种源码**（读 printer / 后端时对着这张表查；右列是"什么样的 Rx 程序会发出它"）：
 
-**`Value` 必须与 `Inst` 分开成 arena**：① 有 `Value` 压根不由指令定义——**形参**、常量、全局、函数；② pass 要按 `ValueId` 索引 `Vec<Option<T>>`（常量传播的格、寄存器分配的 `Loc`），它必须稠密、且**不能因为删一条指令而挪位**。`inst.result: Option<ValueId>` 担起"我定义谁"这个方向，`ValueKind::Inst(i)` 担起反方向，`verify()` 用 `debug_assert` 保证两边一致。
+| 变体 | 源码里长什么样 | 打印出来 |
+|---|---|---|
+| `Alloca { ty }` | 每个 `let` 绑定的家（**恒在 entry 块**，不管 `let` 写在哪一行）；聚合形参的复制槽 | `%0 = alloca i32, align 4` |
+| `Store` | `let x = e` 的落笔、`x = e` / `x += e`、`p.x = e`、`a[i] = e`、聚合实参复制进形参槽 | `store i32 %1, ptr %0, align 4` |
+| `Load` | 读变量 `x`、`p.x` 的后半步、`a[i]` 的后半步、解引用 `*r` | `%2 = load i32, ptr %0, align 4` |
+| `Gep` | **算地址**：`p.x` / `a[i]` 的前半步、`&e` 那个地址 | `getelementptr %struct.Point, ptr %0, i32 0, i32 1` |
+| `Bin` | `+ - * / %`、`& \| ^`、`<< >>`，以及短路 `&& \|\|` 剩下的那一半 | `%3 = add i32 %a, %b` |
+| `Un` | 一元 `-x`、`!b` | `%4 = sub i32 0, %x` |
+| `Icmp` | 六个比较 `== != < <= > >=` | `%5 = icmp slt i32 %a, %b`（结果类型 `bool`） |
+| `Zext` | `b as i32`——`as` 唯一要发指令的一支 | `%6 = zext i1 %b to i32` |
+| `Call` | 任何调用：`f(x)`、`p.sum()`、`println_i32(x)`、`Box::<i32>::new(5)`、`v.push(x)` | `%7 = call i32 @f(i32 %x)`——`call` 后面那个返回类型取 `values[result].ty`（`result: None` ⇒ `void`），实参类型各取自己的 `Value.ty`；**被调方的签名不另存**，在 `funcs[fid]` 上（`Callee::Direct` 指过去就有 `ret` / `params` / `var_args` / `sret`） |
+| `Memcpy` | 整块聚合搬家：`let q = p`（`p` 是聚合）、聚合实参复制、`Vec` 增长搬元素 | `call void @memcpy(ptr, ptr, i32)` |
+| `Phi` | **源码里没有对应物**——mem2reg 提升变量时自己插的（§2.3.3） | `%x = phi i32 [ %a, %entry ], [ %b, %then ]` |
+| `Nop` | **源码里没有对应物**——删掉的指令留下的墓碑 | 不打印 |
 
-**use-def 链是 `Vec<Vec<Use>>`，`Use { inst, operand }`**：`operand: u32` 是操作数槽位号——删一条指令时**必须同时把它从各操作数的使用表里摘掉**，`replace_all_uses_with` 要知道**哪一个槽位**（只存 `InstId` 就得回去重扫操作数，而且 `add %a, %a` 根本分辨不出是哪个）。⚠ **操作数编号只许有一处定义**：`Inst::operands()` / `Inst::set_operand()` 被 printer、use-def 构造器、`verify()` 三处共用（**phi 的 `BlockId` 不算值**，`Callee::Direct` 不参与，`Callee::Indirect(v)` 参与）。⚠ **`use_def` 是派生的、不是权威的**——`Function::rebuild_use_def()` 是 O(N)，**每个 pass 入口都调一次**（脏掉的 use-def 链不是崩溃，是**静默错代码**）；**只有 `use_def` 挂在 `Function` 上**，前驱/后继、支配树、支配边界、活跃性、常量格**全部是 pass 局部暂存**（`Cfg::build(&Function)`）。完整推导与候选对比见 [`arch-phase2.md`](arch-phase2.md) §2.2.2。
+三条口径，缺一条就会读错这张表：① **一条源码表达式 ≠ 一条指令**——`p.x` 是 `Gep` + `Load`，`let x = 1 + 2` 是 `Alloca`（entry）+ `Bin` + `Store`；反过来 `&x` / `&mut T → &T` / `x as u32` **一条都不发**。② **控制流不发指令**——`if` / `while` / `loop` / `break` / `continue` / `return` 产出的是 `Terminator` 和新块，不是 `InstKind` 的成员。③ 除 `Store` / `Memcpy` / 返回 `void` 的 `Call` 外，每条指令都产出一个 `Value`（`ValueKind::Inst`）。
+
+**指令住在一个扁平 arena 里**（`Function.insts: Vec<Inst>` 扁平，`BasicBlock.insts: Vec<InstId>` 只管顺序）：mem2reg 与 DCE 都要**攥住 `InstId`**（rename 阶段手里握着被替换的 `store`，DCE 的工作表是 `Vec<InstId>`），而"每块一个 `Vec<Inst>`"下一条指令只是 `(BlockId, usize)`，一次删除就让该块后续指令的位置全部失效。代价：删除留墓碑（`InstKind::Nop`，`result: None`），printer 跳过它，直到最后可选的压缩 pass 回收。**`Value` 必须与 `Inst` 分开成 arena**：① 有 `Value` 压根不由指令定义——**形参**、常量、全局、函数；② pass 要按 `ValueId` 索引 `Vec<Option<T>>`（常量传播的格、寄存器分配的 `Loc`），它必须稠密、且**不能因为删一条指令而挪位**。`inst.result: Option<ValueId>` 担起"我定义谁"这个方向，`ValueKind::Inst(i)` 担起反方向，`verify()` 用 `debug_assert` 保证两边一致。
+
+**use-def 链是 `Vec<Vec<Use>>`，`Use { inst, operand }`**：`operand: u32` 是操作数槽位号——删一条指令时**必须同时把它从各操作数的使用表里摘掉**，`replace_all_uses_with` 要知道**哪一个槽位**（只存 `InstId` 就得回去重扫操作数，而且 `add %a, %a` 根本分辨不出是哪个）。⚠ **操作数编号只许有一处定义**：`Inst::operands()` / `Inst::set_operand()` 被 printer、use-def 构造器、`verify()` 三处共用（**phi 的 `BlockId` 不算值**，`Callee::Direct` 不参与，`Callee::Indirect(v)` 参与）。⚠ **`use_def` 是派生的、不是权威的**——`Function::rebuild_use_def()` 是 O(N)，**每个 pass 入口都调一次**（脏掉的 use-def 链不是崩溃，是**静默错代码**）；**只有 `use_def` 挂在 `Function` 上**，前驱/后继、支配树、支配边界、活跃性、常量格**全部是 pass 局部暂存**（`Cfg::build(&Function)`）。完整推导见 [`arch-phase2.md`](arch-phase2.md) §2.2.2。
+
+#### 2.2.3 名字：谁铸、怎么拼、凭什么不撞
+
+**两套名字空间，纪律完全不同**：
+
+| | `%` 本地名（形参、指令结果、块标签） | `@` 符号名（函数、全局） |
+|---|---|---|
+| 存不存进 IR | **不存**：`Value` 只有 `kind` + `ty` | **存**：`Function.name` / `Global.name` 是 `String` |
+| 谁铸、什么时候 | printer 打印那一刻现编 | 铸造者铸的那一刻写好，此后不动 |
+| 服务什么 | **读 `.ll` 的人**：pass 会不停增删指令，存在 IR 里的名字迟早过时 | **链接期的身份**：跨 `.o`、与 C 运行时对上，全靠它 |
+
+**本地名的编号规则**见 §2.2.4（两趟、作用域是函数）。⚠ **例子里的 `then` / `join` / `%x` 是给人读的语义标签；printer 实际打的是 `%bb<下标>` 与纯数字值名。**
+
+**符号名的铸造规则**（`Linkage` 三态见 §2.2.2）：
+
+| 什么东西 | 符号名 | `Linkage` | 谁铸 |
+|---|---|---|---|
+| 用户自由函数 `fn f` | `__rx.f` | `Internal` | lowering |
+| 用户方法 `impl Point { fn sum }` | `__rx.Point.sum` | `Internal` | lowering |
+| 源码 `fn main`（`main` 这个拼写留给 C 入口） | `__rx.main`——它就是 `fn main` 的普通 mangle，不是特例 | `Internal` | lowering |
+| C 入口 | `main` | `External` | lowering 收尾（§2.3.5 例 A） |
+| REIMU libc，**照抄、我们只 `declare`** | `printf` `scanf` `malloc` `memcpy` | `External` | 照抄 `backend.md`，不铸 |
+| 运行时契约那四个，**名字照抄、定义由我们发** | `get_i32` `print_i32` `println_i32` `__rx_alloc` | `External` | **lowering 首次用到时发进 `Module`**（连同 §2.3.5 例 A 的包装体与格式串；[`arch-phase2.md`](arch-phase2.md) §2.6 决策 10）——发在 `Module` 里而不是 printer 里，后端才拿得到它们的函数体。⚠ 契约要求 runtime 符号**只链一次** ⇒ 这一段自足；喂 REIMU 的第二个文件是 `{runtime}`，而它是**我们 `BUILD` 自己留的空文件**（[`plan.md`](plan.md) §2.2，Q20 已结案）⇒ 不构成重复定义 |
+| 私有全局（**Rx 没有字符串字面量**，只有包装的格式串 `@.fmt_int` / `@.fmt_int_nl`） | `@.` 开头 | `Private` | 同上，与包装一起铸 |
+| 按类型生成的 helper（`clone` / `eq` / `Vec::push` / `Vec::remove`） | `@__rx.__h.<kind>.<mangle>` | `Internal` | lowering 的 `Helpers::ensure`（首次用到时登记；§2.3.2 六） |
+| struct 类型 / 内建容器类型 | `%struct.Point` / `%Vec`（所有 `Vec<T>` 共用一份） | —（类型不进符号表） | printer |
+
+**三条不撞的保证**（依据是用户标识符文法 `[A-Za-z_][A-Za-z0-9_]*`，`identifiers.md` ⇒ **用户写不出 `.`**，`.` 因此是保留分隔符）：
+
+1. **从源码来的一切符号都带 `__rx.` 前缀** ⇒ 与那批 ABI 钉死的 C 符号恒不相交。⚠ 那批里有 `__rx_alloc`：用户侧若沿用 `__rx_` + 名，`fn alloc` 就铸出 `__rx_alloc`、与 ABI 符号**重定义**，`fn source_main` 撞 `__rx.main` 同理 ⇒ 用户侧一律用 `.`，**`__rx_` 整片留给 ABI**。
+2. **`__rx.` 之后的分隔符也是 `.`**（`__rx.Point.sum`）⇒ `struct A { fn b_c }` 与 `struct A_b { fn c }` 不会铸成同一个符号。
+3. **重名没有安全网**：实测 LLVM 对重名 `@`（`error: invalid redefinition of function`）与重名 `%` 都是**报错**，不会替你加后缀 ⇒ 上面两条是证明义务，不是风格偏好。
+
+**helper 那一家族凭什么不撞**：helper 名固定是 `__rx` / `__h` / kind / mangle 至少四段，而用户自由函数是 `__rx.f`（两段）、用户方法是 `__rx.Point.sum`（三段、第二段是 struct 名）；`__h` 只会与"名叫 `__h` 的 struct 的方法"在第三段前重合（`__rx.__h.clone`），但 helper 的 kind 后面**还有一段 mangle**，所以仍不同名。mangle 里的 `.` 只是分隔符：用户标识符不含 `.` ⇒ `Vec.Box.i32` 不会被解释成用户类型名。规则：标量用类型名（`i32` / `bool` / `unit` …），引用 `RefMut.<T>` / `Ref.<T>`，容器 `Box.<T>` / `Vec.<T>` / `Arr.<T>.<N>`，struct 用源码名。
+
+**进汇编时**：后端直接用 IR 里的 `String` 当标签，**只把 `@` / `%` 剥掉**；`Private` 的全局打成 `.L` 开头的本地标签（`@.str0` → `.L.str0`）。两条实测约束：`.` 与 `$` 在 LLVM 标识符与 RISC-V 汇编符号里都合法（`__rx.Point.sum` 组装出的符号名原样）；而 `.L` 之外的**点开头标签会进符号表**（`.str2` 成为真符号、`.L.str2` 不进）⇒ 私有全局必须落在 `.L` 前缀里，才与 `private` 的语义一致。
+
+#### 2.2.4 printer：Module → .ll
+
+**位置与形态**：`ir::printer::print(m: &Module) -> String` 是纯函数，只读 `Module`、不修改它，也不参与 `--stage=`；唯一调用者是 driver 的 `--emit-ll`（§2.1）。它和 `passes/`、`backend/` 一样直接吃内存 IR。
+
+**内部架构**：模块层一个函数，函数层一个带输出缓冲的结构。
+
+```rust
+pub fn print(m: &Module) -> String
+
+struct FnPrinter<'a> {
+    m: &'a Module,
+    ir: &'a mut String,
+    names: HashMap<ValueId, u32>,      // 本函数的本地值编号
+    labels: HashMap<BlockId, String>,  // 裸标签："entry" / "bb3"；引用处再加 %
+}
+```
+
+**所有分区共用一个缓冲区**：`print` 建 `String`，每个分区 helper 收 `&mut String` 直接追加；不逐段返回 `String` 再拼接。固定文本用 `&'static str` + `push_str`，格式化行用 `writeln!(out, ...)`（`use std::fmt::Write as _;`）。
+
+**模块层：固定分区顺序**
+
+| # | 区 | 打印什么 |
+|---|---|---|
+| 1 | 头部 | `target triple = "riscv32-unknown-none-elf"`、`target datalayout = "e-m:e-p:32:32-i64:64-n32-S128"`。两条都是 printer 里的常量，不进 `Module` |
+| 2 | 类型 | 恒打 `%Vec = type { ptr, i32, i32 }`；再按 `m.struct_tys` 的顺序（依赖后序）逐个打 `%struct.<源码名> = type { <字段类型，逗号分隔> }` |
+| 3 | 全局 | `m.globals` 逐个：`<name> = <linkage>unnamed_addr constant <ir_ty_str(ty)> <init 字面量>` |
+| 4 | 函数 | 按 `m.funcs` 顺序逐个：`f.blocks.is_empty()` ⇒ `declare <ret> <name>(<参数类型列表>)`（`var_args` 追加 `, ...`，**不写 linkage**）；否则交给 `FnPrinter` |
+| 5 | 补充声明 | 模块里出现过 `InstKind::Memcpy` 时补 `declare void @memcpy(ptr, ptr, i32)`；没有就不打 |
+
+⚠ **`declare` 只打 `blocks` 为空的函数**：同一符号已有 `define` 时再补一条 `declare`，LLVM 报 `invalid redefinition of function`。声明里的函数按 `f.params` 里每个 `Value.ty` 只写类型（不写 `%n`）；参数为空且 `var_args` 时写 `(...)`，否则写 `(<类型>, ..., ...)`。**`Function.name` / `Global.name` 已含开头的 `@`，打印时原样写。**
+
+⚠ **不需要把 `declare` 提前**：LLVM 接受前向引用——调用**稍后定义**的函数、以及使用**稍后声明**的函数（`declare` 在调用之后）都实测被 clang 接受 ⇒ 一遍 `m.funcs`、按 `blocks.is_empty()` 分派即可，顺序对 `.ll` 没有语义影响。把声明集中在前只服务阅读习惯，不是正确性要求。
+
+**`struct_tys` 从哪来**：`Module` 的 IR 构造器（`push_value` / `push_const` / `emit_value` / `start_function`）在 lowering 建 IR 时调用 `note_ty` 顺手登记，按“字段依赖在前、自身在后”的后序增长；`&T` / `Box<T>` / `Vec<T>` 只写 `ptr` 或共享的 `%Vec`，不展开。printer 只遍历这张表，不重新走一遍 `Module`。
+
+**函数层：两趟**
+
+1. **编号趟** `number(f)`：`f.params` 按顺序占 `%0…`；再按 `f.blocks` 顺序、块内按 `block.insts` 顺序，对每条 `result: Some(v)` 的指令分配下一个号，写进 `names`。
+2. **打印趟**：函数头 `define <linkage><ret> <name>(<typed(param)>, ...) {`；逐块先打标签（定义处**不带** `%`），再按同一个 `block.insts` 顺序打指令，最后打终结符；`}` 收尾。
+
+**两趟必须共用同一个顺序**：LLVM 要求显式编号按文本顺序递增（实测 `%2 = ...` 后接 `%1 = ...`，clang 报 `instruction expected to be numbered '%3' or greater`）⇒ 编号趟与打印趟必须看到同一序列；`block.insts` 本来就是发射顺序（`emit_*` 一律追加），直接遍历即可。
+
+**phi 的位置**：LLVM 要求 phi 位于块首，但 lowering 目前不造 `Phi`（`InstKind::Phi` 没有构造点）。将来 mem2reg 插 phi 时由插入方保证它们位于块首，printer 仍直接遍历 `block.insts`，不需要排序抽象。
+
+**块标签**：`f.blocks[0]` → `entry`，其余 → `bb<该块在 f.blocks 里的下标>`；定义处写 `entry:` / `bb3:`，引用处写 `%entry` / `%bb3`。本地名字是**函数作用域**：每个 `define` 从 `%0` 重新开始，不同函数出现同一个 `%1` 合法。⚠ 实测 LLVM 把块标签与值名算作**同一个本地名字空间**（同函数并存 `x2:` 与 `%x2` ⇒ `error: multiple definition of local value named 'x2'`）⇒ 两套拼写必须不同。
+
+**operand 两个入口**（避免类型重复打印）：
+
+- `name(v)`：`Inst` / `Param` → `%<names[v]>`；`Global` / `Func` → 它们的 `name`（已含 `@`）；`Const` → 常量字面量。
+- `typed(v)`：`<ir_ty_str(m.values[v].ty)> <name(v)>`。
+
+LLVM 的位点规则：每条指令只有**第一个**操作数位置带类型；`load` / `store` / `gep` / `memcpy` 的指针位置固定写 `ptr`；`call` 的每个实参都写 `typed(arg)`。
+
+**指令模板**（`%r` 是 `result` 的编号；`result: None` 时不写 `%r = `）：
+
+| `InstKind` | 打印 |
+|---|---|
+| `Alloca(ty)` | `%r = alloca <ty_str(ty)>, align <tys.align_of(ty)>` |
+| `Load(p)` | `%r = load <ir_ty_str(values[r].ty)>, ptr <name(p)>, align <ir_align>` |
+| `Store { ptr, value }` | `store <ir_ty_str(values[value].ty)> <name(value)>, ptr <name(ptr)>, align <ir_align>` |
+| `Gep { pointee, base, steps }` | `%r = getelementptr <ty_str(pointee)>, ptr <name(base)>, i32 <idx>, ...`；`GepIndex::Const(n)` 打 `n`，`Value(v)` 打 `%<names[v]>` |
+| `Binary { lhs, rhs, op }` | `%r = <bin_op_str(op)> <typed(lhs)>, <name(rhs)>` |
+| `Unary { op: Neg, value }` | `%r = sub i32 0, <name(value)>` |
+| `Unary { op: Not, value }` | `%r = xor <values[value].ty> <name(value)>, <true（i1）/ -1（i32）>` |
+| `Cmp { lhs, rhs, op }` | `%r = icmp <cmp_op_str(op)> <typed(lhs)>, <name(rhs)>` |
+| `Zext { val }` | `%r = zext <typed(val)> to <ir_ty_str(values[r].ty)>` |
+| `Call { callee, args }` | `[%r = ]call <ret> <callee>(<typed(arg)>, ...)`；`ret` 取 `values[r].ty`，无结果写 `void`；`Direct(fid)` 打 `funcs[fid].name`，`Indirect(v)` 打 `%<names[v]>` |
+| `Memcpy { dst, src, len }` | `call void @memcpy(ptr <name(dst)>, ptr <name(src)>, i32 <len>)`；`MemLen::Const(n)` 打 `n`，`Value(v)` 打 `%<names[v]>` |
+| `Phi { incomings }` | `%r = phi <values[r].ty> [ <name(v)>, %<label(bb)> ], ...` |
+
+`ir_align` 只按值类型取：`I1` → 1，`I32` / `Ptr` → 4（会被 `load` / `store` 的只有这几种；聚合只走 `Memcpy`）。`alloca` 的对齐取源码类型的 `tys.align_of(ty)`。
+
+**终结符**：
+
+| `Terminator` | 打印 |
+|---|---|
+| `Ret(None)` | `ret void` |
+| `Ret(Some(v))` | `ret <typed(v)>` |
+| `Br(b)` | `br label %<label(b)>` |
+| `CondBr { cond, then_branch, else_branch }` | `br i1 <name(cond)>, label %<then>, label %<else>` |
+| `Unreachable` | `unreachable` |
+
+**常量字面量**（`ConstKind`，不带类型名——类型由调用位点写）：
+
+| `ConstKind` | 打印 |
+|---|---|
+| `Int(v)`，`ty == I1` | `true` / `false`（`v != 0`） |
+| `Int(v)`，`ty == I32` | `(v as u32 as i32)`：按 32 位补码打印，避免超出 `i32` 的字面范围 |
+| `Zero` | `zeroinitializer`——LLVM 的“该类型全零常量”，标量与聚合都合法；当前挂在 `I32` 上当 0 用 |
+| `Null` | `null` |
+| `Bytes(v)` | `c"..."`：0x20–0x7E 且不是 `"` / `\` 的字节原样，其余写 `\XX`（两位大写十六进制），NUL 就是 `\00` |
+| `Aggregate(elems)` | 按 `Const.ty` 指着的源码类型展开：数组 `[<elem ty> <lit>, ...]`、struct `{ <field ty> <lit>, ... }`；当前 lowering 未构造，实现时按形状补全 |
+
+**例：`max` 的两趟编号**（函数体见 §2.3.5 例 0）：
+
+| 值 | 来自 | 编号 |
+|---|---|---|
+| `a` / `b` | `f.params[0]` / `[1]` | `%0` / `%1` |
+| a 槽 / b 槽 / if 值槽 | entry 的三条 `Alloca` | `%2` / `%3` / `%4` |
+| load a / load b / icmp | entry | `%5` / `%6` / `%7` |
+| load a | `bb1` | `%8` |
+| load b | `bb2` | `%9` |
+| load 槽 | `bb3` | `%10` |
+
+两条 `store` 没有结果，不占编号；三个块标签分别是 `bb1` / `bb2` / `bb3`。§2.3.5 例 0 里那串 `%0…%10` 就是这张表走出来的。
 
 ### 2.3 运行机制
 
@@ -845,146 +1075,110 @@ pub enum IntPred {                    // 10 个：LLVM 整数比较谓词，一�
 | 1 | `declare_protected_names` | 保护名预填根作用域（各自那张表） | 根 `types` / `values` | — |
 | 2a | `declare_items` | 扫 `ast.root`：顶层 item 进根作用域 + **重名检查**；`struct` 顺手**造壳**；`impl` 什么都不做 | 根 `types` / `values`；`struct_items`；`TyArena` 里的空壳 | 第 1 步 |
 | 2b | `declare_impls` | 扫 `ast.root` 挑出 `impl`：解析目标类型，把关联项的**名字**写进 `assoc` | `assoc` | 2a **全部**走完 |
-| 2c | `check_consts` | 扫 `ast.root`：**求常量值**，每个 `const` 项（顶层 + 关联）都求一遍，再跟它声明的类型比对（`resolve_type` 会顺带 intern 新类型：`kinds` / `interner` / `layouts` 三格，**不碰 `StructDef.fields`**） | `tables.const_values` / `const_color` | 2a（顶层名字）、2b（`assoc`——`Self::N` / `Config::N` 要用） |
+| 2c | `check_consts` | 扫 `ast.root`：**求常量值**，每个 `const` 项（顶层 + 关联）都求一遍，再跟它声明的类型比对 | `tables.const_values` / `const_color` | 2a（顶层名字）、2b（`assoc`——`Self::N` / `Config::N` 要用） |
 | 3 | `finish_structs` | 填每张 struct 的**字段表**（顺带查字段重名，以及"每个声明了的 derive × 每个字段"的能力检查） | `StructDef.fields` | 第 2 步**全部**走完 |
-| 4 | `check_layouts` | **每个** struct 都算一遍布局（环检测就在里面） | `TyArena.layouts` / `StructDef.offsets` / `visiting` | 第 3 步 |
-| 5 | `check_crate` → `check_fn` / `check_block` / `check_stmt` / `check_expr` | 走函数体（表达式、语句、块）。**`check_crate` 是这一趟的分发器**：扫 `ast.root` 把顶层的 `Fn` 与每个 `Impl` 里的 `Fn` 挑出来、判 entry 四条，再逐个交给 `check_fn` | `tables.exprs`（每行 `res` / `ty_id` / `coercion` / `cat`）、`tables.let_tys`：定型与 place 判定的结论全在这里，排期见 [`plan.md`](plan.md) §0 | 2a / 2b（名字齐）、2c（常量值齐）、3 / 4（类型与布局齐） |
+| 4 | `check_fn_sigs` → `check_crate` → `check_fn` / `check_block` / `check_stmt` / `check_expr` | 先一趟把**每个**函数的签名（含接收者、含 `Self` 的替换）解析进 `fn_sig`，再走函数体（表达式、语句、块）。**`check_crate` 是走体那一趟的分发器**：扫 `ast.root` 把顶层的 `Fn` 与每个 `Impl` 里的 `Fn` 挑出来、判 entry 四条，再逐个交给 `check_fn` | `tables.fn_sig`；`tables.exprs`（每行 `res` / `ty_id` / `coercion` / `cat`）、`tables.let_tys`：定型与 place 判定的结论全在这里，排期见 [`plan.md`](plan.md) §0 | 2a / 2b（名字齐）、2c（常量值齐）、3（字段表齐） |
+| 5 | `check_layouts` | **每个** `TyId` 算一遍布局（`struct` 的 `offsets` 也在这趟落，布局环就在里面报）。**收尾**：函数体里的 `&T` / `[T; N]` 是第 4 步才第一次 `intern` 出来的 | `TyArena.layouts` / `StructDef.offsets` / `visiting` | 第 4 步（**所有**会 `intern` 类型的阶段都走完） |
 
-第 2 步自己**是三个子趟**——都只从 item 收集、都不看声明顺序、都必须在往下走之前走完（后面任何一步都可能用到它们定出来的东西）；三个子趟**内部**顺序无所谓，**之间**顺序定死（2a → 2b → 2c）。
+**第 1 / 2 步：让所有名字落地。** 第 2 步的三个子趟**都扫 `ast.root`、各自按 `kind` 过滤**，顺序定死（2a → 2b → 2c）：2a 收顶层名字（`struct` 顺手造壳、`impl` 什么都不做）；2b 解析每个 `impl` 的目标类型（**必须落在某个 struct 上**）、把关联项的**名字**写进 `assoc`（目标类型名是 2a 写进根 `types` 的 ⇒ 必须等 2a）；2c 把**每一个** `const` 项求一遍值并与声明的类型比对——**不管有没有人引用过它**（`const A: i32 = true;` 谁也没用也已经是非法程序）。2c 夹在这里的理由：`[i32; 4]` 与 `[i32; (4usize)]` 必须是**同一个类型** ⇒ 数字必须在 `intern` **之前**求出来；而求值可能走 `assoc`（`Self::N`）⇒ 又不能早于 2b。⇒ **走完第 2 步，名字全齐；第 4 步只查不改。** **重名检查只在三处做**（顶层 item、关联项、struct 字段）；**`let` 是遮蔽**，直接覆盖当前作用域。
 
-**2a：名字进表。** 走 `ast.root`，只做三件事：`Struct { name, .. }` → **造壳**（`new_struct` + 名字进根 `types` + item 收进 `struct_items`）；`Fn` / `Const` → 名字进根 `values`；`Impl` → **什么都不做**（`impl` 不进任何表，2b / 2c 各自扫 `ast.root` 把它挑出来）。
+**第 3 步：字段表。** 按 `struct_items`（`StructId` ↔ `ItemId` 的桥）逐个 struct 解析字段类型、查字段重名（重名的 span 要在手上有 AST 时取）。
 
-**2b：关联项的名字进 `assoc`。** 与 2a 扫同一份 `ast.root`、只挑 `Impl`：`resolve_type(target)` 求出目标类型、**必须落在 `TyKind::Struct(sid)` 上**（数组、`Box`/`Vec`、引用、标量都是编译错误；`impl (S)` 写括号走 `Paren` 那一支、落到同一个 struct），然后 `cur_self = Some(sid)`，把每个关联项的**名字**写进 `assoc[sid]`（同一 struct 的多个 `impl` 块**共用**这一片）。**扫 `ast.root` 只拿得到 `impl` 这条记录、拿不到关联项本身**：关联项不在 `ast.root` 里（§1.2.2），必须从 `ItemKind::Impl.items` 进去。2a 全部走完才开始 2b（目标类型名是 2a 写进根 `types` 的）；2b 还必须排在 2c 与第 3 步之前（字段类型里 `[T; N]` 的 `N` 可以是一条 `S::N` 路径）。
+**第 4 步：函数签名与函数体。** 先一趟 `check_fn_sigs` 把**每个**函数的签名（含接收者、含 `Self` 的替换）解析进 `fn_sig`——**全部解析、不留懒加载**：签名里的 `Self` 只有这一趟有人替它回答"我属于谁"，而调用点可能在它前面声明。函数体的入口是 `check_crate`：顶层 `Fn` ⇒ 判 entry 四条（`main` 必须存在 / 无泛型参数 / 无值参数 / 返回 `()`；判据是**名字文本**等于 `main`，不走值命名空间）、`check_fn`；`Impl` ⇒ 设 `cur_self` 再对 `items` 里每个 `Fn` 调 `check_fn`。**必须查全部函数，不是只查可达的**（签名里的错没人调用也一样要报）。四层函数：`check_fn`（压一层装形参与 `self`——**接收者不是形参**，它由 `recv` 单独声明进作用域）→ `check_block`（进块压栈、按源码顺序 `check_stmt`、取块值——最后一条 `semi: false` 的表达式语句、把块类型**返回**给上层）→ `check_stmt`（`Empty` / `Let` / `Expr` 三个变体；`Let` **先走 `init`、再发绑定**，所以 `let x = x;` 里的 `x` 不是正在声明的那个）→ `check_expr`。**带出一个新块**的 AST 节点只有五处（函数体、`Block`、`Loop`、`While` 体、`If.then_branch`），全是同一支 `ExprKind::Block`。
 
-**重名检查只在三处做，`let` 不做**：顶层 item、关联项、struct 字段走 `declare_type` / `declare_value`（撞了就报，签名见 §2.2.1）；**`let` 是遮蔽**——`let x = 1; let x = 2;` 合法，直接插进当前作用域覆盖。
+**第 5 步：布局收尾。** 对**每个** `TyId` 走一遍 `layout_of` 把布局填满——`struct` 的 `offsets` 也在这趟落，布局环就在这里报（§2.2.1 的三态 DFS）；其余（数组、引用、`Box`、`Vec`）本来就只有这趟会算。**它必须排在第 4 步之后**：函数体里的 `&T` / `[T; N]` 是那一步才第一次 `intern` 出来的，而 lowering 与后端读的 `size_of` / `align_of` 靠这趟填满 `layouts`（那两个入口的 `expect` 就是照这条写的）。
 
-**2c：求常量值。** 把**每一个** `const` 项求一遍值、再跟它声明的 `ty` 比对——**不管有没有人引用过它**（`const A: i32 = true;` 谁也没用也已经是非法程序）。**为什么它钉在 2b 与第 3 步之间**：① `[i32; 4]` 与 `[i32; (4usize)]` 是**同一个类型**，而"同一个类型"在 intern 之后就是"同一个 `TyId`" ⇒ **数字必须在 `intern` 之前求出来**，不能先 intern 再补；② 求值可能要走 `assoc`（`Self::N`），且 `names.md` 让前向引用合法（`const A: i32 = B; const B: i32 = 3;`）⇒ 不能在声明处就地求。完整推导见 [`arch-phase2.md`](arch-phase2.md) §2.3.0。
+**`check_expr` 分内层与出口两层**：`check_expr_inner` 只算"这个表达式自己是什么类型"、**不写表**；出口按 `expected` 查 `coerce` 的允许清单，把**转换后**的类型与转换种类写进 `ExprInfo`、返回给父节点——**父节点用返回值、不读表**，`ty_id` 的写入点因此只有一处。**哪个位点给 `expected` 是一张封闭清单**（给多了就是假拒），见 [`spec-mapping.md`](spec-mapping.md) §7.3。
 
-**常量值的三个调用点**：类型里的数组长度（`TypeKind::Array`，决定 intern 出哪个 `TyKind::Array`）、表达式里的重复长度（`ExprKind::ArrayRepeat`）、`const` 项的初始化式（求值后与声明的 `ty` 比对）。
+**发散（diverge）在 sema 里用 `TyKind::Never` 表示**：`return` / `break` / `continue` 自身返回 `Never`；`loop` 没有指向自己的 `break` ⇒ `Never`；`while` 恒 `Unit`；`if` 无 `else` 恒 `Unit`、有 `else` 走 LUB（两支全 `Never` ⇒ `Never`）。`check_block` 在**非尾语句返回 `Never`** 时把整块记为 `Never`（`exit_early`），尾表达式返回 `Never` 时同样；`check_fn` 见函数体为 `Never` 就跳过返回类型比对。**早退只改结果类型、不改检查流程**：`Never` 之后的语句照常查名字与类型。⚠ 出口的 `expected` coercion 会把 `Never` 改写成目标类型、只在节点上留 `Coercion::Never` ⇒ 单看 `ty_id` 无法判断"这个表达式发散"；块层能只看 `ty_id`，是因为非尾语句走的是无 `expected` 的 `check_stmt`。lowering 侧按"没有值"处理（`lower_value` 返回 `None`；函数尾是 `Never` 时以 `Unreachable` 收口，§2.3.2 三、五）。
 
-**求值族的函数**（都在 `src/sema/mod.rs`）：
+**名字解析两个入口**：`resolve_type`（语法类型 → `TyId`，五种语法形态各一条；数组长度走常量求值）与 `resolve_value_path`（路径 → `ValueSym`，常量上下文与表达式**共用同一个函数**）；"这条路径够不够格当常量 / 当被调方"是**调用方的后置条件**。规则细则（命名空间、六个落点、段数、类型实参）见 [`spec-mapping.md`](spec-mapping.md) §7.7。
 
-- **`eval_const_item` 是唯一碰 `tables.const_values` / `const_color` 的地方**：不在表里（`White`）→ 标 `Gray` → 解析声明的类型 → 求初值 → 比对 → 标 `Black` 并写缓存；撞见 `Gray` 就是环、**在求初值之前**报。
-- **`check_consts`** 只做一件事：扫一遍 `ast.root`（顶层 `Const` 求掉、`Impl` 进 `Impl.items` 求关联常量），**不新收一张清单**（§2.2.1 的"留桥不留副本"）。
-- **`eval_const_value`** 走一个语法节点、**不缓存**（语法节点没有身份、且可被两个项共享）；`expected = None` 的意思是"**没有**期望类型，字面量退回 `i32`"。
-- **`eval_int_literal`** 是"整数字面量的类型怎么选"这条规则**唯一**的家：**`suffix` → 期望类型 → `i32` 兜底**；第 5 步的字面量用的也是它。
-- **`resolve_value_path`** 是**值命名空间**的路径解析，**常量上下文与第 5 步共用同一个函数**；它只回答"这条路径指向哪个 `ValueSym`"，**"够不够格当常量"是调用方的后置条件**。
-- **`array_len`** 期望类型是 `usize`、返回值收成 `u32`。⚠ **2b 也可能撞上它**（`impl [i32; N] {}`），那时 2c 还没跑 ⇒ 它必须走求值器，**不许直接读 `tables.const_values` 的缓存并假定它有值**（这类程序最终一定被 `InvalidImplTarget` 拒掉，只影响报错先后）。
-- **`lookup_value`** 是 `lookup_type` 的镜像：从栈顶沿 `parent` 往外，**不查 `assoc`**——关联常量只以 `Type::NAME` 可达，所以 `impl Config { const N: usize = 3; }` 与 `let N = 9;` 可以共存。
+**要维护的状态只有两样**：作用域栈（**栈顶就是当前作用域**，`cur_scope()` 是个方法、不是字段）与循环栈 `Vec<LoopInfo>`（每层 `kind` / `expected` / `break_tys` 三个字段——`loop` 的类型由 break 值决定，收齐后算 LUB；`break` / `continue` 只在栈非空时合法）。⚠ 它与 lowering 的 `LoopCtx`（`cont` / `exit` / `result`）**故意不同名**：一个答"合不合法"、一个答"跳到哪个块"。
 
-**五种形态各一条**（`ast::ConstValueKind` 正好五个变体）：
-
-| 形态 | 怎么求 | `expected` 往下传吗 |
-|---|---|---|
-| `Int { digits, suffix }` | 切 `digits` 的进制与 `_` 分隔（复用 lexer 的 `base_and_digits_at`），折成 `i64` | 叶子 |
-| `Bool(b)` | 直接就是 `b`，类型恒为 `bool` | 不用 |
-| `Paren { inner }` | 递归进去——`(4usize)` 走的就是这里 | **传** |
-| `Neg { operand }` | 递归求出 `operand` 再取负；**要求操作数的类型是有符号整数**（`-1u32` 是负例） | **不传** |
-| `Path(p)` | `resolve_value_path` 拿到符号、要求它是 `Const` ⇒ 再 `eval_const_item` 取它的**声明类型与值** | **不传** |
-
-**期望类型是这条路上最容易做错的一处**：三个入口**都带期望**（`const` 项的初值式带**它声明的类型**，数组长度与重复长度带 **`usize`**）——`const N: usize = 3;` 之所以合法、`[i32; 4]` 之所以不用写后缀，都是这个原因。**`Neg` 不往下传**：`const N: isize = -1;` 规范定为 **UB**（*it needs the expected type to pass through unary minus*），最简单的读法就是"`-` 那一步不穿透"、里面的字面量拿 `i32` 兜底（UB 的程序不进任何测试，"多报一个错"是安全方向）。**`Path` 不往下传**：路径有它自己声明好的类型——负例的根：`const N: i32 = 2; let a = [1; N];` 里 `N` 就是 `i32`、**不等于** `usize` ⇒ 报错；若允许路径吃期望类型，这条负例会变正例。**环检测**与布局环同一套路（三色 + 一张结果缓存），只是递归边换成"常量项引用另一个常量项"，且规范要求**在求值之前**检出。
-
-**第 3 步：填每张 struct 的字段表。** 需要一条「`StructId` → 那个 struct 的 `ItemId`」的对应，本实现就是 `Sema.struct_items`（2a 按声明顺序收）：`new_struct` 对每个 struct item 恰好调一次、顺序相同 ⇒ **第 k 个结构体的 `StructId` 就是 `StructId(k)`**，下标直接对齐。逐个结构体：设 `cur_self = Some(StructId(k))` ⇒ 对每个字段 `resolve_type(f.ty)`（**会递归、可能 intern 出新类型**）⇒ 查字段重名（重名的 span 必须是**重复的那个字段名**，所以只能在手上有 AST 的这一趟查）⇒ `TyArena::finish_struct`。**循环头按下标**（`for i in 0..n`），**不许**写 `self.struct_items.iter()`——`iter()` 会把 `&self` 攥到循环结束、与循环体里的 `&mut self` 冲突（`ItemId` 是 `Copy`，按下标取出的借用在那一行之内就结束）；**这条对 `Sema` 上所有 `Vec` / `HashMap` 字段一视同仁**（2b / 2c 扫的 `ast.root` 是引用字段，不受约束）。⚠ **`struct_items` 与 `tys.structs` 的下标对齐是唯一靠人守的不变量**：`new_struct` 与 `struct_items.push(item_id)` 必须成对出现，开头加一行 `debug_assert_eq!` 就能在错位的第一时间抓住。
-
-**第 4 步：算布局。** 这是**唯一**写 `TyArena.layouts` 与 `StructDef.offsets` 的地方，规则全在 §2.2.1 的 `layout_of` 那张表里；**每个 struct 都跑一遍**，不看有没有人引用它。
-
-**第 2 步与第 5 步的分工**：顶层 `fn` / `struct` 与关联项都不看声明顺序（`names.md`）⇒ 名字在第 2 步**全部**落地，第 5 步**只查不改**；`let` 反过来顺序敏感，只能边走边加。
-
-**第 5 步：走函数签名与函数体。** 先一趟 `check_fn_sigs` 把**每个**函数的签名解析进 `item_sig`（`ast.root` 里的顶层 `fn`、以及每个 `Impl.items` 里的 `fn`，解析时 `cur_self` 设成它所属的 struct）——**全部都解析，不留懒加载**：签名里的 `Self` 只有在这一趟才有人替它回答"我属于谁"，而调用点可能是它前面声明的函数（`main` 调后面才写的 `helper`）。函数体的入口是 `check_crate`（这一趟的分发器），它扫一遍 `ast.root`：顶层 `Fn` ⇒ 判 entry 四条、设 `cur_self = None`、`check_fn(item_id)`；`Impl { target, items }` ⇒ `resolve_type(target)` 求出 `Struct(sid)`（2b 已经拒过别的），设 `cur_self = Some(sid)`，再对 `items` 里每个 `Fn` 调 `check_fn`；`Struct` / `Const` 跳过。**不遍历 `assoc` 去找"关联的 `Fn`"**：那是 `HashMap`、迭代顺序逐进程变（报错顺序不可复现），而且里面还混着常量；`ast.root` → `Impl.items` 才是那份清单。**必须查全部函数，不是只查可达的**：签名里的错（`fn f(x: Missing) {}`）没人调用它也一样要报。
-
-**entry 四条**（只对顶层那个叫 `main` 的函数判；判据是 `self.text(name.span) == "main"`，**不能**用 `lookup_value("main")`——`const main: i32 = 1;` 会让值命名空间命中 `Const`，误判成"有 main"）：整份没有顶层 `fn main` ⇒ 报错；`has_generic_params` ⇒ 报错；`params` 非空 ⇒ 报错；`resolve_type(ret)` 不是 `Unit` ⇒ 报错（`ret` 缺省就是 `Unit`，所以 `fn main() -> ()` 要放行）。**先走签名，再走身体**（目前只落了"必须有 `main`"这一条）。
-
-**每个函数 `check_fn(&mut self, item_id: ItemId)`**（签名里**没有** `cur_self` 参数——**调用方先设 `self.cur_self` 再调**，因为"这个函数属于哪个 struct"是调用点的知识）：`recv.is_some()` 而 `cur_self` 为空 ⇒ 报错（顶层函数不能有接收者）；`cur_ret` 取自 `item_sig`；`push_scope()` 装形参（每个形参 `declare_value`，**查重不是遮蔽**：`fn f(x: i32, x: i32) {}` 必须报错）；`check_block(body)`（再压一层）；`pop_scope()`。**接收者不是形参**：`recv` 是 `Option<Receiver>`、不占 `params` 的位置；`check_fn` 在 `push_scope()` 之后按 `recv.is_some()` 把 `self` 声明进作用域（值 `ValueSym::Local(BindingId::Recv(item))`），由此"`self` 指谁"由作用域表回答，`cur_self` 只管 `Self`。**形参与 `self` 的类型不在 `check_fn` 里算**——它们是 `item_sig` 里的第 `index` 格与 `recv` 格，`Path` 解析到这两种绑定时直接读表。
-
-**要维护的只有一样东西：当前作用域**——就是 `Sema.scopes` 那个栈（§2.2.1），进块压、出块弹；**当前作用域恒为栈顶**（`Sema::cur_scope()`），没有第二处要同步的状态。第 5 步里 `insert_local`（**只给 `let` 用**，遮蔽、不查重）与 `declare_value`（顶层 item / 关联项 / **形参**，撞了就报）不是一回事。`BindingId` 由**出生地**决定（§2.2.1）：`let` 用 `BindingId::Let(stmt_id)`、形参用 `BindingId::Param { item, index }`、接收者用 `BindingId::Recv(item)`——**没有计数器、没有 `new_binding`**。
-
-**哪些 AST 节点会带出一个块**——第 5 步只有这五处换作用域：函数体 `Fn.body`、`ExprKind::Block`、`ExprKind::Loop`、`ExprKind::While.body`、`ExprKind::If.then_block`。`else` 不在这张表里：`If.else_branch` 是一个 `ExprId`（`else { … }` 是块表达式、`else if` 是 `If` 表达式），两者都从 `check_expr` 那扇门进来。**`check_block` 的机制**一行：`push_scope()` ⇒ 按源码顺序 `check_stmt`（每条语句的结论按 id **写下标**、不 push——parser 建节点是后序、sema 走 AST 是前序）⇒ 取块值（最后一条 `semi: false` 的表达式语句）⇒ `pop_scope()` ⇒ 把块类型**返回**给上层（不落表）。**块类型三条规则**：① 任何一条语句的类型是 `!` ⇒ 块是 `!`（控制流到不了下一条，后面全不可达），尾语句也算；② 否则有块值 ⇒ 块的类型就是块值的类型；③ 都没有 ⇒ `()`。**非尾语句的值必须能丢掉**——与 `()` 相容即可（`!` 不相容检查里自然放行），`{ 1 }` 后面还跟着语句就是编译错误。⚠ **早退检测只决定块类型，不改检查流程**：死代码照查（名字、类型、非 place 目标都报错），只有 place 可变性按 UB 放过（`never.md` §Unreachable code）。
-
-**`check_stmt` 只有三个变体**：`Empty` 什么也不做；`Expr { expr, .. }` ⇒ `check_expr`（`semi` 在这条路上用不上）；`Let { binding, ty, init, .. }` ⇒ **先 `check_expr(init)`、再 `resolve_type(ty)`（有标注时）、最后发绑定并插入当前作用域**（顺序是规范钉的：*a local binding is visible only after its initializer*——先走 `init` 再插绑定，`let x = x;` 里的 `x` 就不是正在声明的那个）。`semi` 留给后面的块定型——它是"谁是块尾"的**唯一**依据（§1.3.5）。
-
-**`check_expr` 是定型的主场**，分**内层与出口**两层，签名都是 `check_expr(e, expected: Option<TyId>) -> Result<TyId, SemError>`。
-
-**内层（`check_expr_inner`）只算"这个表达式自己是什么类型"**：① 递归进子表达式（`ast::ExprKind` 25 个变体全覆盖，`Cast` 另加 `resolve_type`、`ArrayRepeat.len` 走常量求值）；② `Path` 做名字解析，`Field` / `Index` / `Deref` / `Method` 查 `TyArena` 拿类型；③ 带块的变体压弹作用域；④ `break` / `continue` 查循环栈、`return` 与函数尾查 `cur_ret`；⑤ 按每个变体自己的规则算出类型。它**不写表**。
-
-**出口做隐式转换（coercion）**：自己的类型与 `expected` 不同就查 `TyArena::coerce` 的允许清单（`types.md` 的五行 + 内置解引用，§2.2.1）——允许则把**转换后**的类型（就是 `expected`）与转换种类写进 `ExprInfo.coercion`、返回 `expected`；不允许则就地报 `TypeMismatch`。转换后的类型是 `ty_id` 的唯一来源，由 `typed` **写一次** `tables.exprs[e]` 并把类型**返回**给父节点——**父节点用返回值、不读表**，各臂再也不自己写表。
-
-`expected` 是上下文往下传的"这里应该是什么类型"（`let x: u8 = 1;` 里的 `u8`），字面量靠它决定自己的类型；块类型用 `check_block` 的返回值传（`ast.blocks` 与 `ast.exprs` 是两个独立 arena）。判据表见 [`spec-mapping.md`](spec-mapping.md) §7「定型规则表」。
-
-**但"给不给 `expected`"由调用点定，不能一刀切**：规范把转换位点列成一张**封闭清单**（`types.md` §Coercion sites），清单外给了 `expected` 就是假拒。给的有：注解 `let` 的初值、常量初值、赋值右操作数（只有 `=` 那一支——`+=` 的右边是运算符操作数）、实参、`return` 与函数尾、struct 字段初值、下标的 index（`usize`）、`if` / `while` 的条件（`bool`）；**一律给 `None`** 的有：二元 / 一元运算符的操作数、`==` / `!=` 两侧、`as` 的操作数、`&e` / `&mut e` 的内层（期望类型不穿透运算符、不穿过借用；移位两侧甚至可以异型）。`Paren` 内层、块尾、`if` 两分支、`break` 值、`[T; N]` 的元素**只把拿到的 `expected` 往下传**，自己不发明一个。条件位点收的是"必须是 `bool`"这条**类型要求**（`types.md:67`），给 `Some(Bool)` 让它走同一条出口转换 ⇒ `!` 型的条件（`if return {}`）靠 `Never` 的转换自动放行。
-
-**运算符的操作数判据只有三个助手**——九组规则看着有五套，实际只有三个自由度：**每侧剥几层引用**、**剥完两侧要不要相等**、**剥完必须是什么标量**。
-
-- `peel_shared(t)`：`&T` → `T`，非引用原样返回，`&mut T` → `None`。「只允许一层」不在这里管，由后面的标量检查补上——`&&T` 剥完还是 `&T`，本来就不是标量。
-- `scalar_operands(lt, rt, class)`：两侧各 `peel_shared` 一次，各自落在 `class` 认的标量上。`class` 是个 `fn(TyKind) -> bool`，调用点写 `is_int`（算术 / 移位）或 `is_int_or_bool`（位运算）。
-- `orderable(lt, rt)`：**比较类一层都不剥**，直接判「两侧类型相同，或左 `&T` 恰好配右 `&mut T`」，再要求引用链底部是有序标量（**不穿 `Box`**、不穿 struct / 数组）。
-
-`ExprKind::Binary` 的每个臂因此 1–4 行、逐行对应 [`spec-mapping.md`](spec-mapping.md) §7.2 的一张表：算术 = 两侧 `is_int` 且剥完相等、结果取该标量；位 = 同上换 `is_int_or_bool`；移位 = 两侧各自 `is_int`、**允许异型**、结果取左侧；逻辑 = 两侧原样都 `bool`、结果 `bool`；序比较 = `orderable`、结果 `bool`；相等 = 两侧 `TyId` 相同、结果 `bool`。一元 `-` / `!` 走同一个 `peel_shared`（`-` 另加有符号检查）。两个操作数**先都算完类型再判**，结果各自给（算术 / 位 / 移位给标量，比较给 `bool`）。
-
-
-**循环栈**：`break` / `continue` 要一个 `Vec<LoopInfo>`，每层记三样：`kind`（`loop` 还是 `while`——判「`break` 值只在 `loop` 里合法」要看栈顶）、`expected`（`loop` 自己的类型当期望类型下传给 break 值）、`break_tys`（这一层已见的 break 值类型；**裸 `break;` 供 `()` 也要记一条**，收齐后算 `loop` 的类型，一条都没有才是 `!`）。进循环压、出循环弹。**两种循环的体都必须与 `()` 相容**（`loop { 1 }` / `while false { 1 }` 都是编译错误，发散体靠 `!` 的转换放行）⇒ 体按 `Some(Unit)` 定型。⚠ **`while` 的条件在压这一层之前走，且走条件前把外层整摞暂时取走**（`mem::take`，走完放回）——`loop-expr.md:21` 要求条件里的跳转 "must target a loop nested inside that condition"，指向该 `while` 自己或任何外层循环都是错。跳转的判据因此只有一条：**栈空即非法**（`InvalidJumpTarget`）。⚠ 这张栈只回答"合不合法"；lowering 的 `LowerCtx.loops` 那张表回答"跳到哪个块"（那张表的元素类型叫 `LoopCtx`，见 [`arch-phase2.md`](arch-phase2.md) §2.3.1），**两张不是一回事，名字也故意分开**。
-
-**`resolve_type` 把语法类型换成 `TyId`，五种语法形态各一条**（`ast::TypeKind` 正好五个变体）：`Paren(t)` 递归进去（`Box<(i32)>` 走的就是这里）；`Path(p)` 交给 `resolve_type_path`；`Unit` 直接 `TyKind::Unit`；`Ref { mutable, inner }` 递归后包一层；`Array { elem, len }` **先递归 `elem`、再 `array_len(len)` 求出数、最后一起 intern**——**数的存在必须先于那次 `intern`**（理由见前文 2c）。
-
-**`resolve_type_path`：只看 `segments[0]`，多段一律错。** 一个类型路径能解析成什么，规范里是封闭的五项（`paths.md`：内置标量、已声明 struct、`Self`、`Box<T>`、`Vec<T>`）；而类型命名空间里没有任何"装着类型的容器"——没有模块、没有类型别名、`use` 不引入名字、关联项只有常量与函数（没有关联类型）⇒ 第二个 `::` 后面无处可查，`a::B`、`S::Item`、`Self::LIMIT`、`std::vec::Vec<i32>` 全都报错，**跟后面写的是什么无关**。整个函数两步：`segments.len() != 1` ⇒ 报错；否则看唯一的 `segments[0].name`：
-
-| `segments[0].name` | 要几个类型实参 | 产出 |
-|---|---|---|
-| `Ident` 查到 `TypeSym::BoxCtor` / `VecCtor` | 恰好一个 | `TyKind::Boxed` / `TyKind::Vec` |
-| `Ident` 是 `SelfType`（`Self`） | 零个 | `struct_ty(cur_self)`；`cur_self` 是 `None` ⇒ 报错（**`Self` 不是标识符，没有名字可查**） |
-| 其余 `Ident` | 零个 | 查作用域栈的 `types`：`TypeSym::Ty(t)` 直接用它；查不到 ⇒ 报错 |
-| `Ident` 是 `SelfValue`（`self`） | — | 报错：`self` 是接收者、不是类型名 |
-
-`self` 之所以会作为路径段出现在这里，是因为**接收者本身就是一条单段路径**（`self` 在 Rx 里只有"接收者"一个意思）；它在类型位置一律报错——语法收、语义拒。"要几个类型实参"数的是 `segments[0].args.types.len()`（`args` 是 `None`、或 `<>` 里空的，都算零个），三种错法因此各归其位：`Box`（漏写实参）、`Box<i32, bool>`（写多了）、`i32<bool>`（不是容器却写了实参）。**`Box<i32>` 与 `Box::<i32>` 在 AST 里是同一个东西**（两种写法都落进 `PathExprSegment.args`）；生命周期实参在 parser 就被丢掉，所以 `View<'a>` 算零个实参。`Box<i32>` 在这里**能**解析出 `TyKind::Boxed(i32)`——"这个类型能不能当 `impl` 目标"另有检查，不归这个函数管。
-
-**路径与名字怎么解析。** 规范只有**两个**命名空间（`names.md` 的 *Type and value namespaces* 表）：**Type** 与 **Value**——**常量属于 Value**（那行的原文是「Function, constant, local binding, or `self` in an expression」）。所以一条路径往哪张表里查，只看它站在哪个命名空间；"常量上下文"（`const_eval.md` 定义的那三处：`const` 初始化式、数组长度、repeat 长度）**不是第三个命名空间**，只是在一条**值**路径之上再加一条后置条件。
-
-**一条路径只可能出现在这六个槽位**（`ast::PathId` 在 AST 里只有这六个落脚点）：
-
-| # | 槽位 | 谁解析 | 段数 |
-|---|---|---|---|
-| 1 | `TypeKind::Path`（`let x: T`、形参 / 返回类型、字段类型、`impl` 目标、`as T`） | `resolve_type_path` | 只认 1 段 |
-| 2 | `ConstValueKind::Path`（`const` 初始化式、`[T; N]`、`[e; N]`） | `resolve_value_path` + 调用方后置条件 | 1 或 2 段 |
-| 3 | `ExprKind::Path`（表达式里的裸值名） | `resolve_value_path` | 同上 |
-| 4 | `ExprKind::Call.callee`，且它本身是 `ExprKind::Path` | 同上，再加段数守卫 | 同上 |
-| 5 | `ExprKind::Struct.path` | **不解析**（归定型那一趟） | — |
-| 6 | `ExprKind::Method.name`（类型是 `PathIdentSegment`，**不是** `PathId`） | **不解析**（归定型那一趟） | — |
-
-`use` 的 `UsePath` **不在表里**（parser 解析完整条就丢，不进 `ast.paths`）。**段数——先分命名空间，再看上下文限制**：Type 侧只认 1 段（2 段拒——Rx 没有关联类型，`A::B` 在类型位置没有可指的目标）；Value 侧 1 段查值命名空间（**#2 另加**结果必须是 `Const`；**#4 另加**结果必须是 `Fn` / `Builtin`）、2 段头段走 **Type** 命名空间查到那个 struct、再查 `assoc[sid]` 的成员名、≥3 段拒。**值侧的 2 段没有「未命中也放行」这一说**：头段命中 `Box` / `Vec` 构造器就按尾名查**内建表**（`new` / `clone` / `len` / `is_empty` / `push` / `remove`，不在表里就是错；两个容器的 `clone` 另要元素 `Clone`，空容器也一样），命中具名 struct 就查 `assoc[sid]`，**未命中且尾名是 `clone` 时再看该 struct 有没有 derive `Clone`**（有 ⇒ 内建 `clone`；固有方法优先，因为它在 `assoc` 里先被查到），其余一律 `InvalidPath`。
-
-**泛型实参只有一条规则：`args` 只许挂在"命名类型的那一段"上。** 类型位置的段（1 段、2 段的 head）合法，按类型位置的规矩来（`Box` / `Vec` **恰好 1 个**类型实参，具名 struct 与内建标量 **0 个**）；值 / 成员位置的段（2 段的 tail、凡在值命名空间命中的段、方法段）**一律拒**——函数、常量、成员都不是类型。判据落在一个自由函数 `has_type_args(seg)` 上、两处共用：它数的是 **`args.types` 空不空，不是 `args` 是否为 `None`**（生命周期实参不进 `types`）。这一条同时管住 #2 / #3 / #4：`f::<i32>()`（值位置）、`v.len::<i32>()`（方法段）、`Config::<i32>::N`（struct 却带了实参）都被它拒掉。
-
-`resolve_value_path` 返回 `Result<ValueSym, SemError>`——**没有「解析成功、但还没定」的中间态**：1 段的 `self` 不在作用域里、`Self` 当值用、`Box` / `Vec` 没有类型实参或尾名不在内建表里、2 段的头不是具名 struct / `assoc` 未命中（又不是 derive 出来的 `clone`），**全是硬错**。内建成员（含 derive 生成的 `clone`）一律走内建表、不落 `assoc`。可达性判据因此全在**调用方**：#2（常量初值）要求结果必须是 `Const`；#4（callee）只认 `Fn` / `Builtin`，`Local` / `Const` / 解析不出具名物的一律 `NotCallable`——**函数当值是 UB ⇒ 局部量里永远装不了函数，不用去查它的类型**；`(f)()` 合法，靠 `Paren` 把 `res` 照抄下来。单段命中 `Fn` 就放行，**即使它被当值用**（`let f = helper;`）：规范把「函数当值」定为 UB 且不要诊断，不许因它拒程序。
-
-`Self` 只在 `impl` 块内或 struct 声明内有意义（*Self denotes the struct being declared or the target type of the current inherent implementation*）；三个内建 I/O 按名字直接认。
-
-**报什么错**：`SemErrorKind` 照课程给的八类清单一一对应（`semantic/README.md` 按 *name, type, mutability, capability, constant, layout, receiver, entry* 分类）：
-
-| 类 | 什么时候报（一句话） |
-|---|---|
-| **name** | 名字查不到、用错命名空间（`fn` 与 `const` 撞车，`struct` 与 `fn` 不撞）、重复定义 |
-| **type** | 类型不匹配、隐式转换不成立（引用 coercion 远没有 Rust 多）、`as` 的合法组合之外、数组长度不是 `usize` 常量 |
-| **mutability** | `cat` 不是 `Place(Mutable)` 却要写它（赋值 / `&mut` / `&mut self` 接收者）；`Vec` 下标那一步隐含借用向量，那一刻不是 `Mutable` ⇒ 元素降成 `Shared`、里面存再多 `&mut` 也拿不回可变访问；降成 `Shared` 的元素在转换位点上再被拦一次（可变再借用）（判据与例表见 §2.2.1） |
-| **capability** | 判据只有一条：`TyArena::capable`。**声明侧**：`Copy` 必须同时请求 `Clone`、`Eq` 必须同时请求 `PartialEq`、逐字段能力检查（`Box` 字段挡 `Copy`、`&mut` 字段挡 `Clone`…）；**需求侧**：`==` / `!=` 要 `PartialEq`、`[e; N>1]` 要 `Copy`、`clone()` 要 `Clone`（点号形态表现为"没这个方法"，路径形态报 `CloneRequired`） |
-| **constant** | 常量初始化式类型不符、常量环（直接 / 间接 / 关联三种都要检出）、负号加在无符号常量上 |
-| **layout** | 布局环（`struct A { a: A }`）；**只有 `Box`/`Vec` 能破环**，内联数组不破环 |
-| **receiver** | `self` 出现在方法之外、可变接收者需要可变 place、显式关联调用 `S::m(x)` **不做 autoref**、关联值跨 `impl` 块共享同一命名空间 |
-| **entry** | `main` 必须存在、不能有值参数、必须返回 `()`、不能有泛型参数 |
-
-八类之外还要一类**跳转目标**（`break`/`continue` 在循环外、循环条件里的跳转不能指向该循环本身）——细则与分布见 [`spec-mapping.md`](spec-mapping.md) §6.1 的两张表。
+**错误**：`SemError { kind, span }` 是唯一出口，**第一个错误即返回**（不做恢复）。`SemErrorKind` 按规范给的**八类检查**分（name / type / mutability / capability / constant / layout / receiver / entry），外加一类**跳转目标**；每类具体查什么、对应哪些测试点，见 [`spec-mapping.md`](spec-mapping.md) §6.1。⚠ **不可达代码照查**（名字、类型、非 place 目标都报错），只有 place 可变性按 UB 放过。
 
 #### 2.3.2 lowering：AST → IR
 
-一个 `LowerCtx` 走遍 AST，**每条规则都只做"显然正确"的转录**，不做任何需要"想一下"的优化。
+**一、怎么遍历：两趟扫 `ast.root` + 一套互相递归的 `lower_*`（前序、按源码顺序）。** 没有 visitor trait、没有表达式栈、也不先建第二棵树再翻译——AST 节点长什么样，就有一组同名函数按它的形状递归下去，**递归就是遍历**，`Module` 是递归途中被就地写满的。起点是扫**两趟** `ast.root`：
+
+| 趟 | 做什么 | 产出 |
+|---|---|---|
+| 1 | 只**声明**：顶层 `Fn` 与每个 `Impl` 的 `items` 里的 `Fn` 各建一个 `Function` 壳（entry 块与形参 `Value` 就位） | `decls: ItemId → FuncId` |
+| 2 | 才**降体**：同一套分派再走一遍，逐个 `lower_fn` | 每个函数的块与指令 |
+
+**两趟是调用点逼出来的**：`Call` 的被调方是 `Callee::Direct(FuncId)`，而 `fn main() { helper(); }` 后面才写 `fn helper` 这种"先调用后声明"、以及互相递归，都要求**函数体还没降的时候名字就已经有 `FuncId`**。第二趟之后收尾：给源码 `main` 补 C 入口包装 `@main`（§2.2.3）。`Struct` / `Const` / `Impl` 自己不产代码——它们的结论在 `TyArena` / `Tables` 里，lowering 只查。
+
+**从 `lower_crate` 到叶子一共六个入口**：两个驱动器（`lower_crate` / `lower_fn`）、遍历入口 `lower_stmt`、三个表达式入口（`lower_place` / `lower_value` / `lower_into`，见二）；块没有独立入口，由 `lower_value` 的 `Block` 臂处理。调用图只有这么深——`lower_crate`（两趟）→ `lower_fn` → `lower_stmt` / 表达式三入口 → 按变体递归到子表达式（逐格见五）；**每个入口的契约就是下面这张表，本节其余部分是它的展开**：
+
+| 入口 | 签名 | 给什么 / 要什么 |
+|---|---|---|
+| `lower_crate` | `-> Module` | 扫两趟 `ast.root`，返回填满的 `Module` |
+| `lower_fn` | `(item: ItemId) -> FuncId` | 降一个函数体：置 `f` / `cur`、给形参与接收者开槽、`lower_value(body)`、收函数尾 |
+| （`Block` 臂） | 在 `lower_value_inner` 里 | 块的**值**（尾表达式的值）；块没有值 ⇒ `None`；空块直接 `None` |
+| `lower_stmt` | `(s: StmtId) -> ()` | 只做副作用；`let` 的住所（`vars` 里那一项）在这一层落 |
+| `lower_place` | `(e: ExprId) -> ValueId` | **一个地址**——指向 `exprs[e].ty_id` 那块内存的 `ptr`，**绝不 `load`** |
+| `lower_value` | `(e: ExprId) -> Option<ValueId>` | **一个值**：标量是值本身、聚合是它的地址（二）；值不存在（`()` / `!`）⇒ `None` |
+| `lower_into` | `(e: ExprId, dst: ValueId) -> ()` | **没有返回值**：把 `e` 的值写进 `dst` 那块内存——标量一条 `Store`、聚合一笔 `Memcpy`。**前置：`dst` 是"地址已经算好、算它没有任何可观察效果"的指针**（编译器自己开的槽、传进来的 `sret`）——源码里写出来的 place **不**满足（求值顺序，见二、五 `Assign`） |
+| 三个表达式入口的共同后置 | — | `cur` 可能已经变了，**递归之后现读**（纪律 2） |
+
+⚠ **变体落在哪个入口，由"调用方要什么"定**——`Tables` 只说得出"这个节点是不是 place"，"要什么"由消费者定（实参位要值、字段 / 下标的基座要地址、`let` 的初值要写进那个槽），所以**同一个节点在不同位点可以走不同的入口**（`x` 在 `1 + x` 里走 `lower_value`、在 `&x` 里走 `lower_place`）：
+
+| 要什么 | 走哪个 | 前置判断 |
+|---|---|---|
+| **地址** | `lower_place` | `cat == Place` ⇒ 就是那个地址（只可能来自 `Path`(Local) / `Deref` / `Field` / `Index`，以及照抄它们的 `Paren`）；`cat == Value` ⇒ 临时物化（二） |
+| **值** | `lower_value` | `cat == Place` ⇒ 自己补一条 `Load`（聚合不补）；`cat == Value` ⇒ 这个变体自己算 |
+| **写进一块已经在手的内存** | `lower_into` | **无家聚合**走近路、其余一律走默认臂（二） |
+
+**无家聚合**：`kind ∈ { Struct, Array, ArrayRepeat, Call, Method }` **且类型是聚合**。这五个 kind 的聚合值**天生没有地址可当它的值**——字面量还没写进内存、调用要 `sret` 才有地方写——所以必须先有一块目的地才降得下去；其余聚合值（`p` / `p.x` / `a[i]` / 带值的 `if` / `Block`）本来就有家（二）。
+
+**递归的边界**：每个变体都归三类之一（下表），而**每一层递归调用返回后，上一层只准假定三件事**——这是整个 lowering 唯一的纪律：
+
+1. **拿到一个值**（`Some(ValueId)`），类型是 `exprs[e].ty_id`，且**它支配当前的落笔点**——新块一律是从当前块往后接出来的，**发射顺序就是支配顺序**，先降出来的值在后面永远还在（五里所有"先降 A、再降 B、最后落笔"的顺序都靠这条成立）。
+2. **落笔点可能已经变了，甚至没了**：子表达式自己会建块、会封口（`return` / `break` 之后 `cur = None`）⇒ **`cur` 一律在递归之后现读**（`emit` 就是这么写的），**不许在递归之前把它存进局部变量**——这是这类 lowering 最典型的一个 bug（"写回旧块"）。
+3. **`None` 读作"没有值可用"**，两种来源：类型是 `()`（本来就没有值），或类型是 `!`（这条路径上不产值）。**分辨靠 `exprs[e].ty_id`，不靠 `None` 本身**；拿到 `None` 就**不发指令**、也把 `None` 往上传（`1 + return`、`let x = return;` 都是合法的 `!` 用法；`lower_into` 同理——不写那笔，直接返回）。
+
+| 类 | 变体 | 先要安排好的东西 |
+|---|---|---|
+| **A 直接转录**（12 个 + `Binary` 的非短路支） | 叶子 `Lit` / `Unit` / `Path` / `Paren`，直译 `Neg` / `Not` / `Cast` / `Ref` / `Deref` / `Field` / `Index` / `Assign` | **什么都不用**：降完子表达式、把返回值当操作数，在当前块补固定几条指令 |
+| **B 先建块**（7 个 + `Binary` 的 `&&` `\|\|` 支） | `Block` / `If` / `While` / `Loop` / `Break` / `Continue` / `Return` | **块**（三）：`new_block` 建壳 → `goto` 过去 → `seal` / `close` 收口；其中产值的还要 entry 里一块**槽** |
+| **C 先要地址 / 先要身份**（5 个） | `Struct` / `Array` / `ArrayRepeat`（要一块内存才降得下去）；`Call` / `Method`（要 `decls` 里或 `res` 里的那个被调方，聚合返回时还要一块 `sret` 槽） | **目的地地址**或**被调方**——聚合时这五个正好就是上面那个**无家聚合** |
+
+⚠ 四个"要先想一下"的信号词：**要不要开槽**（值跨块汇合）、**要不要建块**（控制流）、**值是不是聚合**（没有值、只有地址——聚合的地址常常现成，见二）、**下游要的是地址还是值**（`&值`、值当接收者 / 基座 ⇒ 临时物化，见二）。前三个决定类，第四个只是当前块里多一条 `Store`（聚合是一条 `Memcpy`）。
+
+两条与 sema 对照才看得出的性质：**sema 自底向上"传类型"，lowering 自顶向下"发指令、向上传值"**——每层要用的一切结论（类型、是不是 place、怎么转换）都在 `Tables` 里现查，不从子节点往回带；**发射顺序就是求值顺序**——Rx 的求值顺序是从左到右，而"往当前块 append 一条指令"天然保序 ⇒ 走完 AST，指令序列已经是执行的顺序，不需要任何调度。
+
+**span 取法**：指令的 span 记的是"**哪段源码让这条指令存在**"（§2.2.2），不是"这条指令等于哪几个字节"——一条表达式可以发 0 / 1 / 多条指令，`p.x` 的 `Gep` 与 `Load` 顶着同一个 span 属正常。三条规则够用：**降谁取谁**（正在降的那个节点的 span）、**隐式的取它服务的那段**、**pass 新造的抄来源**（§2.3.3）。
+
+| 发射点 | 取哪个 span |
+|---|---|
+| `let` 的 `Alloca` | 绑定名（变量在那儿声明） |
+| 其余槽（跨块值、聚合临时家）的 `Alloca` | 需要它的那个表达式 |
+| 表达式发出的指令（含 `Cast` 的 `Zext`、`Field` 的 `Gep`+`Load`） | 该表达式节点（`exprs[e].span`） |
+| `let` 与赋值的 `Store` | 语句 span |
+| 形参与接收者在 entry 的槽与 `Memcpy` | 函数 span（`ParamSig` 里没有 span，§2.2.1） |
+| `Call` 前聚合实参的 `Memcpy` | 调用表达式（用户没写这条复制） |
+| `new_block` | 产生这个块的语法构造（`if` 的支、循环体、函数体）；entry 取函数体 |
+| `end_fn` 收尾的隐式 `ret` | 函数体 |
+| `@main` 包装那几条 | 被包的 `__rx.main` 的**名字** span |
+| pass 新造的块与指令 | 被替换 / 来源那条（内联抄调用点、mem2reg 的 φ 抄被替换的 `store`，§2.3.3） |
+
+⚠ 与 §2.2.2 一致，**`Span` 恒有值**（字段不是 `Option<Span>`）⇒ 真的没有源码来源的就抄上表里最近的一段。**只许造合法区间**：空区间写 `Span { start, end: start }`；`end` 填 `0` 造出 `start > end` 是 bug——谁拿它切 `src[start..end]` 谁 panic。
+
+走遍 AST 的那个东西是 `LowerCtx`；**每条规则都只做"显然正确"的转录**——一里那些"要先想一下"是**安排块与槽**，不是优化。
 
 ```rust
 struct LowerCtx<'a> {
-    ast:    &'a Ast,        // 只读：按 ExprId / BlockId 取回节点本身
-    tables: &'a Tables,     // 只读：exprs[e] 的 ty_id / cat 是"是什么类型、是不是 place"的判据（§1.2.3）
-    m:      &'a mut Module, // ★ 唯一被写的地方：新函数、新块、新指令、新常量、新全局都往这里放
-    f:      FuncId,         // 正在降的函数（新块、新指令的归属）
-    cur:    BlockId,        // 正在写的块 —— 回答"下一条指令插哪"
+    ast:    &'a Ast,        // 只读：按 ExprId 取回节点本身
+    src:    &'a [u8],       // 只读：名字文本只能从源码切（Name 里只有一个 Span）
+    tables: &'a Tables,     // 只读：exprs[e] 的 ty_id / cat 是"是什么类型、是不是 place"的判据（§1.2.3）；
+                            //       fn_sig（每个函数的签名）与 value_to_impl（方法属于哪个 struct）也住这里
+    module: &'a mut Module, // ★ 唯一被写的地方：新函数、新块、新指令、新常量、新全局都往这里放
+    f:      Option<FuncId>, // 正在降的函数（新块、新指令的归属）；第一趟只声明、不降体 ⇒ None
+    cur:    Option<BlockId>,// 落笔点：下一条指令插哪；None = 已封口、现在没地方写（见三）
     vars:   HashMap<BindingId, ValueId>,   // 变量 → 它的住所：let 的住所是 entry 里那条 alloca
     loops:  Vec<LoopCtx>,                  // 循环栈：break / continue 该跳去哪个块
+    decls:  HashMap<ItemId, FuncId>,       // 第一趟的产物：函数项 → 它的 FuncId（调用点靠它）
 }
 
 struct LoopCtx {
@@ -994,33 +1188,293 @@ struct LoopCtx {
 }
 ```
 
-`ast` / `tables` 是只读的 `&`、`m` 是唯一的 `&mut`（"谁改了 IR"永远只有一个答案）；`f` 与 `cur` 分开，是因为 `new_block()` 要同时 push 新块并切换 `cur`，合成一个字段会借两次。**读变量的规则是一句话**：在 `vars` 里就 `load`，不在表里就是形参本身（不可变的标量形参根本不进这张表——它自己就是一个 SSA 值）。**`result` 是个槽而不是 SSA 值**：`loop { break 1; }` 的值要在循环之后才被读到，而那时块已经终结；用槽带值不需要任何分析就一定对，反正 mem2reg 紧接着会把它提升掉（lowering **不自己造 φ**，§2.3.3）。完整论证见 [`arch-phase2.md`](arch-phase2.md) §2.3.1。
+`ast` / `src` / `tables` 是只读的 `&`、`module` 是唯一的 `&mut`（"谁改了 IR"永远只有一个答案）；`f` 是"在给哪个函数添指令"、`cur` 是"添进哪个块"——两件事，换块不动 `f`。**`f` 与 `cur` 都是 `Option`**：`cur = None` 读作"上一个块封口了、现在没地方写"（见三），`f = None` 只出现在第一趟；**`entry` 不占字段**——它恒等于 `module.funcs[f.unwrap()].blocks[0]`（§2.2.2），按 §2.2.1 那条"纯缓存标量不收、改成方法"的口径做成一个方法。**读变量的规则是一句话**：在 `vars` 里就 `load`；不在表里说明这个绑定零尺寸、没建槽（形参与接收者也进 `vars`）。
 
-⚠ **`vars` 的键必须是 sema 给出的"绑定身份"（`BindingId`），绝不能是名字**：`let x = 1; let x = 2;` 是**两个**不同的绑定、**两条** `alloca`；而循环体里的 `let` 只有**一条** `alloca`（那句 `store` 每轮执行一次，槽是同一个）。"哪一处 `let` 是哪一个绑定"是 `tables.exprs[e].res` 的回答范围（§1.2.3）——`ValueSym::Local` 的载荷必须给得出一个绑定身份，否则 lowering 拿不到槽。
+**借用规矩四条**（"接口到处是引用"的正解，都是 NLL 下的自然写法，不是技巧）：
 
-**每条规则怎么降**：
+1. **只读字段借的是 `'a` 数据、不是 `self`**：读一次 `self.ast` 就把 `&'a Ast` 拷出来了，此后 `match &self.ast.items[i].kind { … => self.lower_fn(…) }` 里的 `&mut self` 不冲突；`declare_fn` 里 `let sig = &self.tables.fn_sig[&item];` 之后照样能调 `&mut self` 的造值方法，同理——这个引用也指向 `'a` 数据。真撞上 `E0502` 再把它拷成局部变量（`FnSig: Clone`，一行）。
+2. **`ctx` 自己持有的东西（`module`/`f`/`cur`/`vars`/`loops`/`decls`）借的是 `*self`**：要跨 `&mut self` 调用活着，就先拷出来（`let keys: Vec<_> = self.decls.keys().copied().collect();`），或者只读 `Copy` 载荷（`if let Some(&v) = self.vars.get(&b)`）。
+3. **对 `module` 的写入一律走 `self.<方法>()`**：`lower_*` 里不出现 `self.module.` 的**写**，也不持有 `&mut` 切片或元素引用跨调用。**读**不受这条管，也不必绕：`tables` 住 `&'a Tables`、`module.tys` 只是对 `&'a mut Module` 的一次共享重借，两者在同一个表达式里同时出现编得过（借用检查器按字段、按 `(*self.module).<字段>` 路径分开算）——`mangle` 就是两边一起读的例子。
+4. **唯一会撞 `E0502` 的形状**：从 `self` 借出来的引用**活过了**一次 `&mut self` 调用（`let r = &self.module.funcs[0]; self.pick(); r.to_string()`）。只当实参用掉（`self.begin_fn(r.to_string())`）不撞——接收者的 `&mut` 在实参算完之前只是"预留"（two-phase borrow）。**出路一致：把要留下的东西先变成自有的**（`String` / `Vec` / `Copy` 标量），别让引用跨调用。
+
+**形参为什么天生就是 `Value`**（`ValueKind::Param` 存在的理由）：它**不是任何指令算出来的**——是调用方按调用约定放进来的，一进函数就已经是一个"有定义、有名字"的值。**落法统一走槽**：形参在源码里是 place（`&x` 要得到地址），所以接收者与形参一律在 entry 里 `Alloca` + 把 `Param` 值写进去——标量一条 `Store`，聚合则把传进来的 `ptr`（指向调用方实参）`Memcpy` 到自己这份；此后读它和读 `let` 绑定是同一条 `Load` 路径（mem2reg 再提升成 φ）。
+
+**二、三个表达式入口：分工、以及为什么不是四个（或一个）。** 契约在一那张表里，这里只说**为什么是三个、不是一个 `lower_expr`**，以及三者之间那条环。
+
+**要什么由调用方定 ⇒"要什么"就该在调用点上看得见。** 同一个节点在不同位点要的形状不同（`x` 在 `1 + x` 里要值、在 `&x` 里要地址、在 `x = 5` 里要"写进去"），而**每个位点事先就知道自己要哪一个**——三个入口于是是三个直接调用，没有一个位点需要"拿到结果再判断它是地址还是值"。合成一个 `lower_expr(e) -> ???` 的话：`???` 只能是"值 or 地址"的联合（外加"没有值"），于是**每个调用点都要现 match 一遍**把它拆回自己要的形状——这次 match 没有信息量，因为答案在调用之前就定了；25 个变体的三套降法也要塞进**同一个** match 的每个臂里（臂里再 match"要什么"），而今天是三个小函数各 match 自己那一撮 kind（5 / 19 / 5）。**取地址与取值的区别本来就不该是运行期的分支**：`lower_place` 的 `-> ValueId` 配上"它一定是 `ptr`"这条断言是编译期的类型，合成一个联合体就把它降级成一次运行期检查。
+
+rustc 的 MIR builder 是同一个形状（`rustc_mir_build/src/builder/expr/` 下的 `as_place` / `as_operand` / `as_rvalue` / `as_temp` / `expr_into_dest`，外加类型检查阶段算好的 `Category`）——**按印象引用、没核对源码原文**。
+
+⚠ **三个入口 + 一个共用核心：那条环在构造上不存在**。`lower_place` 对"值类别的表达式"开槽 + `lower_into`；`lower_value` 与 `lower_into` 遇到**无家聚合**时各自**只调一次 `lower_agg_at(e, dst)`**（就地降进一个已经在手的目的地）——递归只发生在 `lower_agg_at` 往子字段 / 子元素里走的那一跳。⇒ **`lower_value` 与 `lower_into` 之间不再互相调用**，"两处判据必须逐字一致"这条规矩随之作废：即便两边的 `is_homeless_agg` 判得不一样，后果也只是**多一块临时槽 + 一笔多搬的 `Memcpy`**（`lower_value` 现开临时家、`lower_into` 走默认臂），不是挂死。
+
+**`PlaceMut` 那个载荷 lowering 不看**——它只分 place / value 两支，三态是 sema 用来拒负例的：`&x` = `lower_place(x)`（零指令）、`*r` = `lower_value(r)`、`&mut T → &T` 同为零指令（可变性只在 sema 那侧存在，运行期全是 `ptr`）。
+
+**`coercion` 只有两种动作**（它记在**产出那个值的表达式自己**身上——`if` 的分支、数组元素、`break` 的值、接收者，`Identity` 从不进表）：`RefToInner { from }` ⇒ **沿类型链补若干条 `Load`**——`from` 是转换前的引用类型，`ExprInfo.ty_id` 是转换后的引用类型，从 `from.inner` 走到 `ty_id.inner`，每下一层一条 `Load`（与五的"解引用链"是同一件事，只是起点换成"一个值"）；`AutoRef` / `AutoRefMut` ⇒ 点号调用的接收者要的是 `&base`（`base` = 方法签名接收者类型的内层，也就是候选链走到的那一层）：接收者自己的类型就是 `base` ⇒ `lower_place` 取地址（接收者是值就走临时物化）；否则从 `lower_value(recv)` 出发逐层 `Load`，**停在 pointee == `base` 那一层**，别一路剥到底（`&mut Box<Counter>` 上调 `Box` 的 `clone`，要的是 box 槽地址而不是 `Counter` 的地址）。其余（`MutToShared` / `Never`）零指令。⇒ 补动作的地方是 **`lower_value` 的出口一处**，覆盖所有消费者；`lower_place` / `lower_into` 不碰它。
+
+**聚合没有值、只有地址**：`Value.ty` 里不许有聚合（不变式 3），所以聚合类型的表达式降出来的是**一个 `ptr`**——本来就有家的（`p` / `p.x` / `a[i]`；带值的 `if` / `Block` 的家就是它们自己那块汇合槽，三）就是那个家；**无家聚合**（一）的家则要现开一块临时槽（字面量就地写进去、调用走 `sret` 写进去）。⇒ **`lower_value` 对聚合不补 `Load`**，消费者拿到地址后自己决定是 `memcpy` 搬走还是接着往下用。
+
+`lower_into` 是**无家聚合**的一条近路：**它的默认臂就是 `lower_value` + 一条复制指令**（标量 `Store`、聚合 `Memcpy`），只有无家聚合才绕开默认臂、**直接降进目的地**——字面量就地写、调用改传 `sret`——省掉"先造进临时槽、再整块搬过去"那一次 `memcpy`。**是近路不是规则**：退化成默认臂必须同样正确。用它时目的地一律是**编译器自己开的槽**（`let` 的槽、字段 / 元素初值的位置、汇合槽、`sret` 返回槽、临时物化的槽）——这正是它那条前置条件。⚠ **源码里写出来的目的地不走它**：`a[i] = v` 的求值顺序是"右值 → 目的地地址 → 存"（`expressions.md` 的求值顺序表），提前算地址就改了顺序 ⇒ `Assign` 自己按那个次序调 `lower_value` + `lower_place`（五）。
+
+**临时物化**（`expressions.md` §Temporary places）。`cat == Value` 而下游要一块**地址**时——字段 / 下标的基座、点号调用的接收者、`&T` `&mut T` 的操作数、赋值的目的地——全走同一条：把值**求一次**，标量 `temp_slot` 开槽 + `lower_into(e, 槽)`，然后一律用**槽的地址**。**只有标量真要开槽**：聚合的值本来就是一个地址（上一段）⇒ 地址现成、零额外指令（`Vec::<i32>::new().push(5)` 的接收者是聚合值 ⇒ 就是把它的槽地址交出去）。⚠ **"求一次"是硬要求**（`make_array(30)[0] = mark(11)` 里 `make_array` 只调一次、副作用只发生一次）——地址从物化这一步拿，**别把子表达式降两遍**。槽开在 entry ⇒ 活到函数尾：规范明确允许"把临时存储留到函数返回"（`expressions.md` 的 Temporary lifetime 段），所以 `let r = &mut make_array()[0]; *r = 99;` 这种跨语句借用天然成立，**不需要任何生命周期机械**。
+
+**值要跨块汇合就过槽**：带值的 `if`、`loop` 的 `break` 值、短路 `&&` `||` 都产出一个"从某条支路来的值"，而 lowering **不造 φ**（那是 mem2reg 的活，§2.3.3）⇒ 一律在 entry 开一个槽，各支路 `store` 进去、汇合后 `load` 出来（聚合则槽的地址本身就是值）。**用槽不需要任何分析就一定对**，mem2reg 紧接着会把这个槽也一并提升掉；完整走查见例 0 的 `max`（§2.3.5）。
+
+**变量在 IR 里长什么样**：一个绑定 = **entry 里一条 `Alloca`（它的家）+ 读 / 写各一条 `Load` / `Store`**。三件事要分开看：
+
+- **开槽恒在 entry，且只开一次**：`let` 写在函数中间也好、写在循环体里也好，槽都在 `blocks[0]`（不变式 5，§2.3.4）。两个理由：`alloca` 的语义是"**再**要一块栈"，写在循环体里就每轮再要一块（循环一百万次 ⇒ 一百万个槽，而那些被取过地址的槽 mem2reg 提不掉）；而后端要靠"entry 里的 `alloca` 就是全部"在**序言里一次算好栈帧**。⇒ **`let` 那一行只落一笔 `Store`**，槽是"给将来的每一轮"用的——这也是 `emit_in` 唯一的用处（`let` 正降到函数中间，它的家却在 entry；能往收口的块里补，靠的是 §2.2.2 把 `insts` 与 `term` 分成两个字段）。**代价**是栈帧按"**所有**绑定之和"算（`if` 里那个槽即便那个分支不执行也占着），不等于"最深路径之和"——多出来的由 mem2reg 收回：地址没被取走的标量槽全消掉，留下的只有取过地址的、以及聚合槽（与 `-O0` 的 clang 同理）。要再省是**槽下沉 / 栈槽着色**那个优化的事，不是 lowering 的策略（[`arch-phase2.md`](arch-phase2.md) #66）。
+- **读写不在 entry**：`Load` / `Store` 发在**当前落笔点**（`emit`），循环体里的那句 `store` 每轮执行一次、槽还是同一个。
+- **`vars` 只回答"哪个绑定住哪儿"**：`BindingId → Alloca` 的结果；`Load` / `Store` 的 `ptr` 就是它。
+
+⚠ **`vars` 的键必须是 sema 给出的"绑定身份"（`BindingId`），绝不能是名字**：`let x = 1; let x = 2;` 是**两个**不同的绑定、**两条** `alloca`；而循环体里的 `let` 只有**一条** `alloca`（那句 `store` 每轮执行一次，槽是同一个）。"哪一处 `let` 是哪一个绑定"是 `tables.exprs[e].res` 的回答范围（§1.2.3）。
+
+**三、块怎么切：一个落笔点 `cur` + 一条封口规则。** 基本块的定义（§0.2：从第一条进来就一路走到底、末尾一条跳转）**是按执行定义的、不是按语法定义的** ⇒ 它没法按语法切：`while` 的体、`if` 的两支这些"语法上的一个块"，里面只要出现嵌套控制流就早不止一个基本块了（`while c { if x { continue; } f(); }` 的体里有条件跳、`continue`、回边，加上循环自己的条件块与出口块，一共五块）。lowering 反过来做——**不切块，只维护"现在往哪儿写"**：
+
+- `emit` 往 `cur` 上 append；**`cur` 一挪，块就换了** ⇒ 块边界 = 落笔点挪过的痕迹，与语法无关；块不是"一段代码"，是**两个落笔点之间那段发射**。
+- **终结一个块 = 封口**：写完终结指令后 `cur = None`。
+- 已经封口的块没人能再往里写——`emit` 只在 `cur` 是 `None` 时现开一个不可达块（下面第 2 类）。
+
+块边界只有三种来源：
+
+| # | 什么时候 | 动作 |
+|---|---|---|
+| 1 | 控制流构造 | `if` / `while` / `loop` / 短路 `&&` `\|\|` 进来时先 `new_block` 把要用的块建壳，再 `goto` 过去 |
+| 2 | 封口之后还要继续降 | `break` / `continue` / `return` 之后还有语句 ⇒ `cur` 停在 `None`；下一次 `emit` 现开一个**不可达块**装剩下的代码（语义阶段照样检查过它们，所以照样要降；这个块的终结指令最后留 `Unreachable`） |
+| 3 | 落下边 / 回边 | 循环体降完要跳回条件块、`if` 两支降完要跳去 join |
+
+⚠ **第 3 类挂在"降完之后 `cur` 所在的那个块"上，而且只在它还开着的时候才挂**：`while c { break; }` 的体降完时已经封口了，再补一条回边，轻则写出一个到不了的块号，重则**把 `break` 的终结指令覆盖掉**。所以"封口"与"收口"是两个动作：
+
+```
+seal(term)    // 断言当前块没封口：写上终结指令，然后 cur = None
+close(term)   // 没封口才 seal —— 落下边 / 回边一律用它
+```
+
+⇒ `while` 的收尾**不是** `finish_block(body_bb, Br(cond_bb))`（体里一出现控制流，`body_bb` 就早封口了），而是 `close(Br(cond_bb))`——**这一行就是整个"块怎么切"的答案**：
+
+```rust
+// `while cond { body }`——进来时 cur 是"循环之前"那块
+let cond_bb = self.new_block();
+let body_bb = self.new_block();
+let end_bb  = self.new_block();
+self.close(Terminator::Br(cond_bb));      // 前驱收口：此时 cond_bb 的 id 已经拿到（这条边也用 close，见下）
+self.goto(cond_bb);
+let c = self.lower_value(cond).unwrap();  // 条件（bool）在 cond 块里降
+self.close(Terminator::CondBr { cond: c, then_bb: body_bb, else_bb: end_bb });
+self.loops.push(LoopCtx { cont: cond_bb, exit: end_bb, result: None });
+self.goto(body_bb);
+self.lower_value(body);                   // ★ 体里可以再分块、可以 break / continue
+self.close(Terminator::Br(cond_bb));      // 回边：挂在"体降完时所在的块"上，且只在还开着时挂
+self.loops.pop();
+self.goto(end_bb);                        // 循环之后从这里接着降
+```
+
+⚠ **构造入口那条边也用 `close`**：`fn f() { return; while c { g(); } }` 里整个循环落在不可达代码里、`cur` 是 `None` ⇒ 挂不上边、也不该挂——那两处 `close` 都无块可收，循环块于是**没有任何前驱**（§2.3.3 的清理把它整片删掉）。**实现里所有终结指令都走 `close`**——连条件降完那一刻也不保证有块：`if { return 1; true } {}` 的条件末尾就是死代码。`seal` 只作为 `close` 的原语存在。
+
+`loop { body }` 与它只差一处：**没有条件块**——前驱与 `continue` 都直接跳体块（`cont` 就是体块自己），`result` 换成"循环带值"时那个槽。`if` 是同一个形状：建 then / else / join 三壳、`goto(then)`、降体、`close(Br(join))`、`goto(else)`、降体、`close(Br(join))`、`goto(join)`；**没有 `else` 时 else 边直接指向 join**（不必建空块）。
+
+**一个表达式内部也会切块**（短路 `&&`）：`a && b` 的值只能来自两支之一，而两支在不同的块里。`||` 是同一个形状：**只对调 `CondBr` 的两个后继**（槽里先落的都是 `l`，短路时它就是答案）：
+
+```rust
+// `a && b`（bool）——一个表达式内部切出三个块
+let slot = self.temp_slot(self.bool_ty);          // entry 里一块槽
+let l = self.lower_value(a).unwrap();             // ① 在当前块里降 a（a 自己也可能切块）
+let rhs_bb = self.new_block();
+let end_bb = self.new_block();
+self.emit_void(Store { ptr: slot, val: l });      // ② 先按"a 是假"落笔：这条路上 a 就是答案
+self.close(CondBr { cond: l, then_bb: rhs_bb, else_bb: end_bb });
+self.goto(rhs_bb);
+let r = self.lower_value(b).unwrap();             // ③ b 可能自己又是短路（递归下去）
+self.emit_void(Store { ptr: slot, val: r });      // ④ 真这条路上把 ② 那笔覆盖掉
+self.close(Br(end_bb));
+self.goto(end_bb);
+self.emit(Load { ptr: slot }, self.bool_ty)       // ⑤ 表达式的值 = 汇合块里的一次 load
+```
+
+**封口之后 `cur` 指着的块是"没人跳进来的块"**——`if` 两支都 `return` 的函数是最容易写错的一格：
+
+```rust,ignore
+fn f(c: bool) -> i32 { if c { return 1; } else { return 2; } }
+```
+
+| # | 走到哪 | 做什么 | 走完 `cur` |
+|---|---|---|---|
+| 1 | 条件 | `c` 是不可变标量形参 ⇒ 直接当操作数、零指令；建 then / else / join 三壳 | entry |
+| 2 | 收口 | `close(CondBr { c, then, else })`；`goto(then)` | then |
+| 3 | then | 体是 `{ return 1; }` ⇒ 一条 `close(Ret(Some(1)))` ⇒ **封口**；体降完那句 `close(Br(join))` **无块可收**（这正是 `close` 存在的理由） | **None** |
+| 4 | else | 同理 ⇒ `close(Ret(Some(2)))`；两支都降完，`goto(join)` | join（空的） |
+| 5 | 函数尾 | 尾表达式的类型是 `!`（sema 给的 `ty_id`）⇒ **不发 `ret`**，把 join 的终结指令留成 `Unreachable` | join |
+
+```llvm
+define internal i32 @__rx.f(i1 %0) {
+entry:
+  br i1 %0, label %then, label %else
+then:
+  ret i32 1
+else:
+  ret i32 2
+join:
+  unreachable
+}
+```
+
+⚠ 第 5 步的判据是**类型**（函数尾是 `!`），不是"看看 `cur` 是不是空"——`join` 明明是个好端端的块，只是没人跳进来。这种**没有前驱的块**留在 IR 里是合法的，mem2reg 之前有一个删不可达块的小 pass 收掉它们（§2.3.3）。
+
+**四、构造 IR 的入口**：lowering 不直接 push 那几个 `Vec`，一律经 `LowerCtx` 上这几个薄动作（它们包着 `Module` 的 push）；每个动作顺带维持一条 §2.3.4 的不变式。**分三层看，就不是一张平铺的清单**——层与层的调用方向是单向的：遍历层里调用落笔层与造实体层，反过来从不。
+
+*（1）遍历层——跟着 AST 形状走*
+
+| 动作 | 签名 | 做什么 |
+|---|---|---|
+| `begin_fn` | `(&mut self, name: String, sig: &FnSig, span: Span) -> FuncId` | 建 `Function`（`Internal`，`sig.ret`，`span` 取**函数名**那一处，§2.3.2 的 span 表）+ entry 壳 + 形参 `Value`（聚合返回时 sret 占 `params[0]`）；**不碰 `f`/`cur`/`vars`**。它转调 `start_function` |
+| `start_function` / `begin_raw_fn` | `(name, ret: IrTy, sret: Option<TyId>, param_tys: &[IrTy], linkage, var_args, span, with_entry) -> FuncId` | 函数壳的唯一构造点：**sret 先入 `params[0]`**，其余形参下标顺移；`Param.index` 与最终位置一致 |
+| `declare_fn` | `(&mut self, item: ItemId) -> FuncId` | 第一趟：铸名（`__rx.f` / `__rx.Point.sum`）+ 查 `fn_sig` + `begin_fn` + 记进 `decls`——分派处只调这一个，`decls` 不会漏记 |
+| `wrap_c_main` | `(&mut self, src_main: FuncId) -> FuncId` | 收尾：`begin_raw_fn("main", IrTy::I32, None, &[], Linkage::External, …)`，体是 `call void @__rx.main()` + `ret i32 0`（§2.2.3、§2.3.5 例 A） |
+| `lower_fn` | `(&mut self, item: ItemId) -> FuncId` | 第二趟：置 `f`/`cur`（后者指向 entry）、给接收者与形参（零尺寸除外）在 entry 开槽并绑进 `vars`、体交给 `lower_value`、最后收函数尾 |
+| `end_fn` | `(&mut self, ret_ty: TyId, tail: Option<ValueId>, span: Span)` | 第二趟的函数尾，`cur` 还开着才收口：`!` ⇒ 什么都不发（留 `Unreachable`）；聚合返回 ⇒ 尾值已经是一个地址（二）⇒ 一条 `Memcpy` 进 `params[0]`、再 `Ret(None)`；`()`/0 字节 ⇒ `Ret(None)`；否则 `Ret(tail)`。**收的是源码返回类型**：`!` 与 `()` 在这里是两回事（发不发 `ret` 不同），而 `IrTy` 把它们都拼成 `Void`（§2.2.1） |
+
+*（2）落笔层——往当前块写一条指令*
+
+| 动作 | 签名 | 做什么 |
+|---|---|---|
+| `emit` | `(&mut self, kind: InstKind, ty: IrTy, span: Span) -> ValueId` | 有结果的指令：append 到 `cur`（已封口就先现开一个不可达块）+ push `Value { ty }` + 两头互指，返回新 `ValueId`。**结果的类型由调用点给**（`IrTy`，§2.2.1）——`Load` / `Icmp` / `Call` 现推推不出来 |
+| `emit_void` | `(&mut self, kind: InstKind, span: Span)` | 无结果的指令（`Store` / `Memcpy` / 返回 `void` 的 `Call`） |
+| `emit_in` | `(&mut self, b: BlockId, kind, ty: IrTy, span) -> ValueId` | 发进**指定块**——唯一的用处是 entry 里的 `alloca`（`let` 写在函数中间，它的家却在 entry） |
+| `new_block` | `(&mut self, span: Span) -> BlockId` | push 一个 `term: Unreachable` 的空块，**只建壳、不动 `cur`** |
+| `seal` / `close` / `goto` | 见上（三） | 封口 / 收口 / 换落笔点——`seal` 写终结指令并清空 `cur`，`close` 只在 `cur` 还开着时 `seal`；`cur()` 在 `cur` 为 `None` 时现开一个不可达块（§2.2.2） |
+| `temp_slot` | `(&mut self, ty: TyId, span: Span) -> ValueId` | entry 里一条 `alloca`：跨块值的槽、聚合的临时家（二、三）。**收源码类型、给 `IrTy::Ptr(ty)` 的值**：开多大要 `TyId`，槽的地址是 `ptr` |
+
+*（3）造实体层——不发指令，往 arena 里放东西*
+
+| 动作 | 签名 | 做什么 |
+|---|---|---|
+| `const_int` / `const_null` | `(&mut self, v: i64, ty: IrTy) -> ValueId` / `(&mut self, ty: IrTy) -> ValueId` | 常量池里推一条 `ConstKind::Int` / `Null`，并直接给出可当操作数的 `ValueKind::Const` 值；**收的是 IR 类型**——`I1` 与 `I32` 的区别正是 `const N: bool = true` 与 `const N: i32 = true` 的区别。`Null` 的 `ty` 必须是 `Ptr(_)` |
+| `global_str` | `(&mut self, name: String, bytes: Vec<u8>) -> ValueId` | 私有全局（`@.fmt_int` 这类格式串），`Linkage::Private`；字节序列成为一条 `ConstKind::Bytes`，`Global.ty` = `IrTy::Bytes(N)`；返回它作为裸 `ptr` 操作数的值（`Ptr(unit)`） |
+| `declare` | `(&mut self, name: String, ret: IrTy, params: &[IrTy], var_args: bool, span: Span) -> FuncId` | `blocks` 为空的 `Function`（`printf` 这类外部符号；`var_args` 记在 `Function` 上） |
+
+**`undef` 连变体都不留**：`let` 必须有初值（`StmtKind::Let` 的 `init` 不是 `Option`）、没有别处会要一个"无关紧要的值"，而未初始化数据的读取被规范排除（`references.md` 的 Excluded reference executions）⇒ `ValueKind` / `ConstKind` 里都没有这一支。真需要时（比如某个"值无所谓"的位点）加一个变体是一行，那时会有真实用例、也有测试点叫得住。
+
+**已经收口的块还能往里补指令**：`BasicBlock.insts` 与它的 `term` 是两个字段（§2.2.2）⇒ 往 `entry` 追加一条 `alloca` 不碰它的终结指令，哪怕 entry 早就收口了（这正是把终结指令独立成字段换来的好处）。
+
+**`new_block` 只建壳、不切 `cur`，顺序因此固定**：先拿到后继块的 id，才能把当前块的终结指令写出来（`Br(cond_bb)` 要点名一个还没有内容的块 ⇒ 块必须能"先建壳、后填实"）。
+
+**五、每个节点怎么降**（一里那三类的逐格展开）：
+
+**语句与项**（不落在表达式三入口上的那些）：
 
 | AST | 降成 |
 |---|---|
 | 形参 | 直接是 `Value`（`ValueKind::Param`），**不是槽** |
-| 局部变量（`let`） | **entry 块**一条 `alloca`（大小与对齐查 §2.2.1），`let` 处一条 `store` |
-| 读变量 / 写变量 | `load` / `store`（聚合类型除外，见下） |
-| 算术 / 比较 | 一条 `Bin` / `Icmp` |
-| `if` / `while` / `loop` | `new_block` 建壳 → `CondBr`/`Br` → `finish_block` 收口 |
-| `break` / `continue` / `return` | 一条终结指令 **+ 开一个不可达的新块**继续降后面的语句（新块的终结指令留着 `Unreachable` 占位不动，§2.2.2）。**不可达代码照样要降**——语义阶段照样检查它 |
-| `println_i32` 等内建 | 一条 `declare` + 一条 `Call`（包装体见 §2.3.5） |
+| `StmtKind::Empty` | 什么都不发 |
+| `StmtKind::Let` | **entry 块**一条 `Alloca`（类型 = `let_tys[stmt]`、大小与对齐查 §2.2.1），`BindingId → 槽地址` 写进 `vars`，再 `lower_into(init, 槽)`（标量一条 `Store`、聚合一笔 `Memcpy`；**无家聚合**直接降进这个槽、不走临时槽）。⚠ 初值是 `!` ⇒ 这笔写**不发**（一·3）；**0 字节类型（`()`）连 `Alloca` 都不发**；`mut` 在 lowering 里不留任何痕迹（可变性只在 sema 那侧）。⚠ **`vars` 是平表、键是 `BindingId` ⇒ 遮蔽完全不用管**：`let x = x + 1;` 里那个 `x` 被 sema 解析成**外层**绑定，查表自然拿到外层的槽——**不需要作用域栈、也从不弹出** |
+| `StmtKind::Expr` | `lower_value(expr)` 把结果丢掉（`semi` 只影响"是不是块尾"、不影响降法） |
+| `ItemKind::Struct` / `Const` / `Impl` | 自己不产代码——结论在 `TyArena` / `Tables` 里，lowering 只查 |
+| `ItemKind::Fn` | 两趟：第一趟 `declare_fn`（建 `Function` + entry 壳 + 形参 `Value`，**不碰 `f`/`cur`/`vars`**）、第二趟 `lower_fn`（置 `f`/`cur`、给接收者与形参（零尺寸除外）开槽并绑进 `vars`、体交给 `lower_value`、收函数尾） |
 
-**整套 lowering 的枢纽只有两个函数**（place/value 二象性，直接消费 §1.2.3 的 `Category`）：`lower_place(e) -> ValueId` 返回**一个 `ptr`、绝不 load**，`lower_value(e)` = 前者且标量时补一条 `load`；`tables.exprs[e].cat` 决定哪一个是合法的、`tables.exprs[e].ty_id` 决定要不要补 `load`，**lowering 绝不自己重新判断"这是不是 place"**（那是 sema 的活）。`Category::Place(_)` 降出来的是**一个 `ptr`**、不是那个 place 的类型的值 ⇒ `&x` 就是 `lower_place(x)`、`*r` 也走 `lower_place`（引用运行期就是一个 `ptr`）、`&mut T → &T` 同样**零指令**（§2.2.2 没有 `Bitcast`）。**`PlaceMut` 那个载荷 lowering 不看**——它只分 `Place` / `Value` 两支；三态是 sema 用来拒负例的，写进表里只是为了"一行结论"这条约定（§1.2.3）。
+**表达式 25 个变体**，按"先要安排什么"分三张表（类的定义见一）：
 
-**聚合类型只住在内存里，`Value.ty` 恒为标量**：标量（四个整数 / `bool` / `&T` / `&mut T` / **`Box<T>`**）是一个 SSA 值、mem2reg 能提升；聚合（struct / `[T;N]` / **`Vec<T>`**）**或任何被取过地址的**住一个栈槽，访问一律"地址 + `GEP` + 标量 load/store"、mem2reg 不动它。⇒ mem2reg 永远不会插一个 struct 的 φ，寄存器分配永远不见多字宽的值，后端只需要**一套**"搬字节"的概念；整块聚合的搬家是一条 `Memcpy`。**`Vec<T>` 是 `%Vec = type { ptr, i32, i32 }`**（数据指针 / 长度 / 容量，12 字节 align 4）：**长度必须存**（`len()` 可观测），容量自由（`heap.md`：*Capacity and growth are unobservable implementation choices*）；它**永远不会被提升**（每个方法都收 `&self`/`&mut self`，地址必然被取）。
+*A 直接转录*——降完子表达式，在当前块补固定几条指令：
 
-**聚合实参 / 返回值：一次定死**（完整论证见 [`arch-phase2.md`](arch-phase2.md) §2.3.1）。**实参用"被调方复制"**：调用方传指向实参 place 的 `ptr`，被调方 entry `alloca` + `memcpy` 进来 ⇒ `fn f(mut x: [i32;3])` 里改 `x` 碰不到调用方（规范明写要考：*mutating the parameter … must not modify the caller's value*）。**返回值用 `sret`**：调用方分配目标槽、把地址当隐藏的 `params[0]` 传进去，被调方写那儿再 `ret void`；**绝不要**"被调方在自己栈帧里分配再返回指针"（`g(f())` 时 `g` 的栈帧会覆盖 `f` 已经死掉的那块）。clang 打印成 `sret(%struct.S)` 的那个属性我们**不必打**（只是优化提示），普通前导 `ptr` 参数合法，自己的后端读 `Function.sret` 就知道。标量直接按值传；`()` 什么都不传、也不占返回寄存器。
+| 变体 | 入口 | 降成什么（子节点用哪个入口降） |
+|---|---|---|
+| `Lit`（整数 / `bool`） | value | 常量池里一条 `Const`（类型取 `exprs[e].ty_id`、**值取 AST 节点上的 `value`**——parser 已算好，§2.2.1 模板 2）；**零指令** |
+| `Unit` | value | `None`（0 字节，没有值）；**零指令** |
+| `Path` | place 或 value | 按 `res` 三种：`Local` ⇒ **先看类型**：0 字节 ⇒ `None`（那种 `let` 没有槽，别去 `vars` 里瞎找）；否则查 `vars`——在里面就 `Load`（**那是内存形态**，§2.3 开头：`alloca` 的地址是一个 SSA 值、每条 `load` 的结果又是一个，所以这不违反 SSA；mem2reg 之后再改成"直接使用那个 SSA 名"，§2.3.5 例 0），不在表里就是那个形参 `Value`（形参天生是值，读它零指令）；`Const` ⇒ 内联成常量（`const_values`）；`Fn` / `Builtin` ⇒ 只在被调位置有意义（当值用是 UB，正例里不出现） |
+| `Paren(e)` | 照抄 | 转发给同一个入口，**零指令**（它只传播 `cat`，不改 IR） |
+| `Neg` / `Not` | value | 子 `lower_value` ⇒ 一条 `Un`。⚠ 一元 `-` / `!` 收**一层共享 `&`**（`-&mut a` 不收，sema 已挡），而**剥这一层的是运算、不是取值**（`operator-expr.md`：*the scalar load needed by the operation occurs when that operation is performed*）⇒ 操作数类型是 `&T` 时**再补一条 `Load`**：`lower_value` 给的是那个 `ptr`（引用值），不是被指的标量 |
+| `Binary`（算术 / 位 / 移位 / 比较） | value | 两侧 `lower_value` ⇒ 一条 `Bin` / `Icmp`。`/` `%` 按 `ty_id` 有没有符号选 `SDiv`/`UDiv`、`>>` 选 `AShr`/`LShr`；序比较同样按操作数选 `Slt…` / `Ult…`，**`bool` 必须走无符号**（LLVM 的有符号 `i1` 把 `true` 当 -1，`icmp slt i1 false, true` 会被折成假）。⚠ **引用操作数同样由运算自己剥**：算术 / 位 / 移位只收**一层共享 `&`** ⇒ 补一条 `Load`；序比较收**任意层**（逐层可变性一致）⇒ **每层一条 `Load`**，比的是目标值、不是地址。⚠ **`==` / `!=` 的操作数是聚合时不是一条 `Icmp`** ⇒ 走结构相等那一族（下面 ⚠）。⚠ **移位量要先掩码**（多一条 `And 31`）：`3i32 << 33u32` 的答案是 **6**（`operator-expr.md`：*shift amounts are masked to their least significant 5 bits*，且"对常量折叠后的普通表达式同样成立"——正例 `codegen/shifts/` 专测这个）——**没掩码的 `shl i32 3, 33` 在 LLVM 里是 poison**，clang 直接把它折成垃圾 |
+| `Cast` | value | 子 `lower_value`。⚠ **操作数是 `bool` ⇒ 一条 `Zext`**（`false`/`true` → 0/1 是零扩展）；其余（四种 32 位整数互转）**零指令**。`as` 不在 `coercion` 里，就在这一臂现判 |
+| `Ref { mutable, inner }` | value | `lower_place(inner)`——inner 是 place ⇒ **零指令**（`&T` 与 `&mut T` 运行期是同一个 `ptr`；`coercion` 是 `MutToShared` 时同样零指令）；**inner 是值 ⇒ 临时物化**（一条 `Store`：`let p = &mut 20;` 正例里有；与点号调用接收者那一处是同一个动作，见二） |
+| `Deref(e)` | place | `lower_value(e)`——引用 / `Box` 的值就是一个 `ptr`，本层不额外发指令（链上那几条 `Load` 见下） |
+| `Field { recv, name }` | place | 沿解引用链走到那个 struct，再一条 `Gep`（字段下标 = `struct_def(sid).fields` 里的位置） |
+| `Index { recv, index }` | place | 沿解引用链走到数组 / `Vec`：数组的基址就是元素基址；`Vec` 先从头部 `Gep(字段 0)` + `Load` 取出数据指针。下标 `lower_value`，再一条 `Gep(elem_ty, base, index)` |
+| `Assign`（`=`） | value（`()`） | **右值 → 目标地址 → 存**：`lower_value(rhs)`、再 `lower_place(lhs)`、最后一条 `Store`（`expressions.md` 的求值顺序表就是这个次序，**不是先算地址**）；聚合右侧改走 `Memcpy`。⚠ **这一格不用 `lower_into` 近路**：它的目的地是源码写出来的 place，而近路要求目的地先算好（二） |
+| `Assign`（复合） | value（`()`） | **右操作数 → 目标地址 → 读改写**：`lower_value(rhs)` → `lower_place(lhs)` → `Load` → 一条 `Bin` → `Store`。⚠ **`lhs` 只降一次**（下标若降两遍就是算两遍、副作用也跑两遍）；移位的两侧允许异型，opcode 同样按 `ty_id` 选、**量同样要先掩码**；右侧是 `&T` 时同样由运算补一条 `Load`（见上一行 `Binary`） |
 
-**不加 `inbounds`**：元素步进用单下标形式 `gep T, ptr %data, i32 %i`，这要求丢掉 `inbounds`（带它就被逼进 `[0 x T]` 数组类型与双下标形式）⇒ **一律发朴素 `getelementptr`**。
+**解引用链**（`Deref` / `Field` / `Index` 共用的那一步）：引用与 `Box` 的值**就是**它指向的地址 ⇒ 整条链只有"从槽里读出来"那一下要 `Load`——先 `lower_value(recv)` 拿基座（是个 place ⇒ 一条 `Load` 把指针读出来；聚合 place ⇒ 它的地址本身就是基座；已经是指针的值 ⇒ 零指令），此后**每再往下一层引用 / `Box` 补一条 `Load`**，直到类型落在目标上。`Vec` 不在链上（`heap.md`：`Vec` 没有内置解引用）⇒ 它只有"头部取出数据指针"那一步。**字段 / 下标的基座从不真开槽**：结构体 / 数组 / `Vec` 的值就是它的槽地址、引用 / `Box` 的值就是它指向的地址（`make_record(50).data[0]` 两步都现成）。
+
+*B 先建块*——进来先建壳、最后收口（三）：
+
+| 变体 | 入口 | 降成什么 |
+|---|---|---|
+| `Block` | 照抄尾表达式的 `cat` | 逐条 `lower_stmt`；**尾表达式的值用返回值交给上层**（`Option<ValueId>`，见二）。块尾 = 最后一条 `semi: false` 的表达式语句（§1.3.5），它的 `lower_value` 给 `Some` 就是块的值，否则这个块没有值 |
+| `If` | value | 三壳 + 两支 + join（三）。**有值 ⇒ entry 里开一块槽**，各支 `lower_into(尾, 槽)`、标量在 join 里 `Load` 出来；聚合时槽的地址本身就是值（二） |
+| `While` | value（`()`） | 条件块 / 体块 / 出口块（三） |
+| `Loop` | value | 没有条件块：前驱与 `continue` 都跳体块；带值 ⇒ `LoopCtx.result` 那块槽，各 `break` 写它 |
+| `Break(e)` | value（`!`） | 有值 ⇒ `lower_into(e, result 槽)`（`LoopCtx.result`）；`close(Br(loops.last().exit))`；返回 `None` |
+| `Continue` | value（`!`） | `close(Br(loops.last().cont))`；返回 `None` |
+| `Return(e)` | value（`!`） | 标量返回 ⇒ `lower_value(e)` + `Ret(Some(..))`；**聚合返回 ⇒ `lower_into(e, params[0])` 再 `Ret(None)`**（那个槽是调用方给的目的地，二）；`e` 是 `!` 时没有值可返，非 void 函数以 `Unreachable` 收口；返回 `None` |
+| `Binary`（`&&` / `\|\|`） | value | 三个块 + 一个过槽的值（三）：`&&` 的两支对调、两笔 `Store` 的值对调即为 `\|\|` |
+| `break` / `continue` / `return` 之后的语句 | — | 落进现开的**不可达块**（三·第 2 类）。**不可达代码照样要降**——语义阶段照样检查它 |
+
+*C 先要地址 / 先要身份*：
+
+| 变体 | 入口 | 降成什么 |
+|---|---|---|
+| `Struct { path, fields }` | value（地址） | `lower_into(e, dst)`：目标槽逐字段 `Gep(0, k)` + 每个字段一条 `lower_into(初值, 字段地址)`。⚠ **求值按源码顺序、下标 `k` 取声明顺序**（`expressions.md`：struct 字段按源码顺序求值、不是声明 / 布局顺序）——两条顺序在这一臂里对齐 |
+| `Array([e…])` | value（地址） | 同上，逐元素 `Gep(elem_ty, base, i)`；长度 = 元素个数。**元素按源码顺序求值**，正好是 0、1、2 … |
+| `ArrayRepeat { elem, len }` | value（地址） | 元素降**一次**、写 N 遍（`len` 走常量求值，是编译期整数）；`N == 0` 一个字都不写 |
+| `Call { callee, args }` | 标量 ⇒ value；聚合 ⇒ 地址 | **被调方**：剥 `Paren` 后看 callee 的 `res`——`Fn(item)` ⇒ `Callee::Direct(decls[item])`、`Builtin(b)` ⇒ 那一族包装符号。实参逐个降：标量 `lower_value`、**聚合传 place 的地址**；**聚合返回 ⇒ 要先有一块目的地当第一个实参**——`lower_value` 自己开临时槽、`lower_into` 近路下就是 `dst`（二）；表达式的值 = 那块目的地的地址。**返回路径按被调方签名的 `ret` 分派**（不是表达式转换后的 `ty_id`——`!` 会被 `Coercion::Never` 改成别的类型）：`()` / `!` ⇒ `emit_void`、表达式无值；聚合 ⇒ `emit_void` + `args[0] = 目的地`；标量 ⇒ `emit_value` |
+| `Method { recv, … }` | 同 `Call` | 被调方在**点号调用自己那行**的 `res`（sema 候选链挑出来的）；**接收者是第一个实参**——`coercion` 是 `AutoRef` / `AutoRefMut` ⇒ 目标是 `&base`（`base` = 签名接收者类型的内层）：接收者类型 == `base` 时 `lower_place(recv)`（取地址；接收者是值就走临时物化），否则从 `lower_value(recv)` 出发逐层 `Load`、停在 pointee == `base`；没有 `AutoRef` 时 `lower_value(recv)`；其余同 `Call` |
+
+⚠ **内建成员分两种落法**：能在已有内存上直接算出来的**不发调用**（数组长度是常量；`Vec` 的 `len` / `is_empty` 是头部一次 `Load`，`push` / `remove` 另说），其余走 `Call`（`Box::<i32>::new` 就是 `__rx_alloc` + 一次 `Store`，§2.3.5 例 A）。完整的十种内建、按类型生成的 helper 与 ABI 见本节**六**。
+
+⚠ **聚合上的 `==` / `!=` 是同一族的第二件事**（`builtin-traits.md` §PartialEq）：`==` 比的是**目标值**（"references compare their referents rather than their pointer addresses"）⇒ 标量一条 `Icmp`、引用先剥到目标；**聚合不许 `memcmp`**（padding 不算、地址不算：`Pair { flag: bool, x: i32 }` 的 `bool` 后面就有 padding），只能逐字段 / 逐元素递归比。`Box<T>` 比它指的 `T`、`[T;N]` 展开比、`Vec<T>` 先比长度再**循环**逐元素比（`[a,c] == [c,a]`、含 `Box` 与 `Vec` 的 struct 都出现在正例里）——⇒ 这条要**建块**（`Vec` 那个循环），是运算符里除短路 `&&` / `||` 之外唯一要建块的一个；结构相等与 `clone` 一样**按类型生成一份 helper**（`@__rx.__h.eq.<mangle>` / `@__rx.__h.clone.<mangle>`，见六）。
+
+**聚合类型只住在内存里，`Value.ty` 里没有它**：标量（四个整数 / `bool` / `&T` / `&mut T` / **`Box<T>`**）是一个 SSA 值、mem2reg 能提升；聚合（struct / `[T;N]` / **`Vec<T>`**）**或任何被取过地址的**住一个栈槽，访问一律"地址 + `GEP` + 标量 load/store"、mem2reg 不动它 ⇒ mem2reg 永远不会插一个 struct 的 φ，寄存器分配永远不见多字宽的值，后端只需要**一套**"搬字节"的概念；整块聚合的搬家是一条 `Memcpy`。**`Vec<T>` 是 `%Vec = type { ptr, i32, i32 }`**（数据指针 / 长度 / 容量，12 字节 align 4）：**长度必须存**（`len()` 可观测），容量自由（`heap.md`：*Capacity and growth are unobservable implementation choices*）。
+
+**聚合实参 / 返回值：一次定死**（完整论证见 [`arch-phase2.md`](arch-phase2.md) §2.3.1）。**实参用"被调方复制"**：调用方传指向实参 place 的 `ptr`，被调方 entry `alloca` + `memcpy` 进来 ⇒ `fn f(mut x: [i32;3])` 里改 `x` 碰不到调用方。**返回值用 `sret`**：调用方分配目标槽、把地址当隐藏的 `params[0]` 传进去（⇒ **建 `Function` 时就要为它压一个 `Param`**，其余形参下标顺移；这一条现已补出，见 [`plan.md`](plan.md) §3.2 的第 ④ 处对不上），被调方写那儿再 `ret void`（**绝不**"被调方在自己栈帧里分配再返回指针"——`g(f())` 时 `g` 的栈帧会覆盖 `f` 已经死掉的那块）。clang 打印成 `sret(%struct.S)` 的那个属性我们**不必打**（只是优化提示）。标量直接按值传；`()` 什么都不传。
+
+**不加 `inbounds`**：元素步进用单下标形式 `gep T, ptr %data, i32 %i`，这要求丢掉 `inbounds` ⇒ **一律发朴素 `getelementptr`**。
+
+**六、内建与 derive：能就地算的就地算，其余走 helper。** 十种 `Builtin` 分派如下（载荷是容器 / 数组 / 被 clone 的类型）：
+
+| `Builtin` | 降成 |
+|---|---|
+| `GetI32` | `call i32 @get_i32()` |
+| `PrintI32(v)` / `PrintlnI32(v)` | `call void @print_i32(i32 v)` / `@println_i32` |
+| `ContainerNew(Box<T>)` | `call ptr @__rx_alloc(i32 size(T), i32 align(T))`，再把实参 `store` 进去（聚合实参是 `Memcpy`） |
+| `ContainerNew(Vec<T>)` | 头部三笔 `store`：`data = null`、`len = 0`、`cap = 0`；**不分配** |
+| `ArrayLen([T; N])` | 常量 `N`（零指令） |
+| `VecLen(v)` / `VecIsEmpty(v)` | `Gep` 字段 1 + `Load i32`；`is_empty` 再一条 `Cmp Eq 0` |
+| `VecPush(v, x)` | `call void @__rx.__h.vec.push.<mangle>(ptr v, <param T> x)` |
+| `VecRemove(v, i)` | `call ...vec.remove...`；标量元素直接返回，聚合元素走 sret |
+| `Clone(T)`，`T` 是标量 / `&T` / `()` | **恒等**：标量与引用零指令，`()` 没有值 |
+| `Clone(T)`，其余 | `call ...clone...`；`Box<T>` 返回 `ptr`，其余聚合走 sret |
+
+**接收者规则**（`Method` 那一臂）：sema 的 `Builtin::sig` 把接收者声明成 `&T` / `&mut T`，lowering 按接收者上的 `coercion` 决定——`AutoRef` / `AutoRefMut` ⇒ 目标是 `&base`：接收者类型 == `base`（`base` = 该 `&T` 的内层 `T`）就 `lower_place(recv)`，否则从值出发逐层 `Load` 停在 pointee == `base`（`&mut Vec<T>` 的 `push`、`Box<Node>` 的 `total` 都走这一支）；没有 `AutoRef` 时 `lower_value(recv)`。helper 的形参类型恒为 `IrTy::param`：容器 / 聚合是 `Ptr(T)`，元素与标量按值。
+
+**helper 的 ABI 与算法**（符号 `@__rx.__h.<kind>.<mangle>`，`Linkage::Internal`；聚合返回一律 sret）：
+
+| helper | 其余形参（聚合返回时 sret 额外占 `params[0]`，不在本列） | 算法 |
+|---|---|---|
+| `clone.<T>`（非 `Box`） | `[ptr T]` | 逐字段 / 逐元素把 `src` 克隆进 `dst`；内部一律先问 `needs_deep_clone(ty)`——不需要就整块 `Memcpy`，需要就递归调对应类型的 `clone` helper |
+| `clone.Box.<T>` | `[ptr Box<T>]`，返回 `ptr T` | 从 `src` 读出旧指针，`__rx_alloc(size(T), align(T))` 出新块，再按 `needs_deep_clone(T)` 决定 `Memcpy` 还是 `clone` 进新块 |
+| `eq.<T>` | `[ptr T, ptr T]`，返回 `i1` | 标量：两条 `Load` + `Cmp Eq`；引用（`&T` / `&mut T`）与 `Box<T>` 都先读出指针、再比**被指的值**（聚合则递归调 `eq`，标量则 `Load` + `Cmp`）；struct / 数组逐字段逐元素**短路**；`Vec<T>` 先比 `len`，再循环逐元素比（计数槽在 entry `alloca` 后**立刻 `store 0`**，不能读未初始化的栈）；**不用 `Memcmp`**（padding 与地址都不算） |
+| `vec.push.<T>` | `[ptr Vec<T>, param T]` | `len == cap` 时把容量长到 `cap * 2 + (cap == 0)`、分配并 `Memcpy` 旧元素；把 `x` 写进 `data + len`；`len += 1` |
+| `vec.remove.<T>` | `[ptr Vec<T>, i32]` | 先复制出下标处的元素（聚合走 sret），再从 `i+1` 到 `len` 逐元素左移一格，最后 `len -= 1`；越界是 UB，不查 |
+
+`needs_deep_clone(ty)` 是 clone 的一个辅助谓词：标量与 `&T` 为假（指针直接复制），`Box<T>` / `Vec<T>` 为真，struct 与数组递归问字段 / 元素的类型；它只用来把"整块 `Memcpy`"与"逐层递归"分开，不改变语义。
+
+`Vec` 的头部恒为 `%Vec = { ptr data, i32 len, i32 cap }`（§2.3.2 末）：`len` 是一次 `Load` 字段 1，`push` / `remove` 是上面那两个 helper；下标访问取字段 0 得到数据指针，再 `Gep(elem_ty, data, i)`，同样不查越界。
+
+**惰性生成与递归类型**：`Helpers { helpers: HashMap<(kind, TyId), FuncId>, pending: VecDeque<Job>, runtime: HashMap<RuntimeSym, FuncId> }`。`ensure` **先**把函数壳（`begin_raw_fn`：签名 + entry）登记进 map、**再**入队，所以 `clone.Node` 的 body 里遇到 `Vec<Node>` 时，`ensure(clone, Vec<Node>)` 再遇到 `Node` 只会命中已有的 `FuncId`；`drain` 在 `lower_crate` 收尾时把队列弹空。运行时符号走另一张表：`runtime_fn(sym)` 命中 `runtime` 就直接返回，否则建好一份再登记；`RuntimeSym` 是 `Alloc` / `GetI32` / `PrintI32` / `PrintlnI32` / `Printf` / `Scanf`，前四个建包装体，后两个只 `declare`。格式串这类私有全局用 `globals: HashMap<RuntimeGlobal, ValueId>` 缓存（`FmtInt` / `FmtIntNl`）。用到了才发、每个至多一份。
+
+**运行时包装体**（都在首次用到时发进 `Module`，`External`）：
+
+| 符号 | 体 |
+|---|---|
+| `@get_i32` | `%p = alloca i32`；`scanf(@.fmt_int, %p)`；`load %p` |
+| `@print_i32` / `@println_i32` | `printf(@.fmt_int, v)` / `printf(@.fmt_int_nl, v)` |
+| `@__rx_alloc(size, align)` | `p = malloc(size)`，返回 `p`（REIMU 的 `malloc` 已满足对齐；`align` 参数按 ABI 保留） |
+| 声明 | `declare i32 @printf(ptr, ...)`、`declare i32 @scanf(ptr, ...)`、`declare ptr @malloc(i32)` |
+| 格式串 | `@.fmt_int = private constant [3 x i8] c"%d\00"`、`@.fmt_int_nl = private constant [4 x i8] c"%d\0A\00"` |
+
+**`@main` 包装**：源码 `fn main` 铸造为 `@__rx.main`（`Internal`，返回 `void`）；收尾再发一个 `@main`（`External`，`() -> i32`），体是一条 `call void @__rx.main()` + `ret i32 0`。递归调用 `main()` 只会看到 `@__rx.main`，与 C 入口不冲突。
 
 #### 2.3.3 mem2reg
 
 **前置条件只有一个谓词 `is_promotable`**：一个 alloca 可提升 ⟺ 它的类型是标量 **且** 它的 `ptr` 值的使用**只有 `Load`/`Store`**（没进过调用、没当过 `GEP` 的基址、没被 `store` 出去）。不满足就**留在内存里**——`Vec` / 被取地址的局部自动落选。
+
+**入口先删不可达块**：从入口做一次可达性标记，没被标到的块全删——lowering 会留下它们（§2.3.2 三：封口后接着降的那块、两支都 `return` 之后的那个 join、落在不可达位置上的整个循环）。⚠ 判据必须是"**从入口可达**"而不是"没有前驱"：`fn f() { return; while c { } }` 留下的是一整片**没有入口的环**，按前驱删会删出死循环。支配树 / 支配边界 / 活跃性全都建立在"从入口可达"上，带着不可达块跑会算出没有意义的支配关系；这一步很小，但必须先跑。
 
 算法是教科书流程：支配树（Cooper–Harvey–Kennedy 迭代法）→ 支配边界 → 在定义块的迭代 DF 上放 φ → 沿支配树 DFS rename（每个 alloca 一个"当前定义"栈）→ 把死掉的 `Alloca`/`Load`/`Store` 打成墓碑。
 
@@ -1029,12 +1483,13 @@ mem2reg 的**正确性标准**：它**必须保持**下面的不变式 6（用�
 #### 2.3.4 写下来的不变式（`ir/verify.rs` 逐条查）
 
 1. 每个 `Value` **恰有一个**定义处；`inst.result` 与 `ValueKind::Inst` **互相一致**
-2. 每个块恰有一个终结指令，且它的目标 `BlockId` 指向**活着的**块（建壳-填实，§2.2.2）
-3. **每个 `Value.ty` 是标量**（§2.3.2）
+2. 每个块恰有一个终结指令，且它的目标 `BlockId` 指向**活着的**块（建壳-填实，§2.2.2）。⚠ **"从入口可达"不是不变式**：lowering 会留下不可达的块（§2.3.2 三），它们由 mem2reg 入口那一步删掉（§2.3.3）
+3. **每个 `Value.ty` 是 `I1` / `I32` / `Ptr(_)` 之一**：聚合只住内存，`Void` 不产生值（无结果的指令走 `emit_void`，`Call.result = None`）（§2.2.1、§2.3.2）
 4. **每条 `Phi` 都挂在某个块的 `phis` 里**，不在 `insts` 里（"φ 恒在块首"由 §2.2.2 的单列字段保证，verifier 只需查两边没有漏挂或重挂）
 5. **所有 `Alloca` 都在 `blocks[0]`**（entry）——后端"序言里一次性算栈帧"靠这条
 6. 每个用点都被它的定义**支配**（内存形态下白拿；mem2reg 必须保住）
 7. `use_def` 与 `Inst::operands()` 一致（`debug_assert` 下查）
+8. **每条 `consts[i]` 自洽**（`kind` 与 `ty` 不许打架，§2.2.2）：`Int` 只挂 `I1` / `I32`，挂 `I1` 时值 ∈ {0, 1}；`Zero` 不挂 `Void` / `Ptr`；`Null` 只挂 `Ptr(_)`；`Bytes(v)` 的 `ty` 恰是 `Bytes(v.len())`；`Aggregate(elems)` 的 `ty` 是 `Aggregate(t)`，`elems` 逐位与 `t` 的元素类型同型、长度与 `t` 的元素数相等
 
 **它抓的是"某一组输入上输出错"这类故障**（脏掉的 use-def、incoming 块已被删的 φ）——那正是 `optimization` 判据（优化不许改变行为）要防的东西。**每个 pass 入口 `debug_assert` 调一次**。
 
@@ -1047,6 +1502,105 @@ make ll-run IR=<我们的 .ll>  INPUT=<.in 文件>
 ```
 
 `semantic` 与 `codegen` 的正例**是同一批源文件**（逐字节相同，只是目录不同）⇒ 把语料编成 clang 接受的 `.ll`、跑出的 stdout 对得上，阶段二即交付；进阶段三就只剩"汇编生成得对不对"。
+
+**例 0：逐句走查**（先看这个，例 A 是同一个机制的完整版）。两个函数——一个带形参和返回值、一个带 `let` 和 `if`：
+
+```rust,ignore
+fn max(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+fn main() {
+    let x = max(1, 2);
+    if x < 3 { println_i32(x); }
+}
+```
+
+**① `max`——形参先落槽。** `a` / `b` 是形参 ⇒ entry 里各开一条槽、把 `Param` 值 `Store` 进去（§2.3.2）；读它们走 `Load`。这里的 `if` 是**有值的表达式**（函数尾），值要跨块汇合 ⇒ lowering 给它再开一条槽带出来，**不自己造 φ**（与 `LoopCtx.result` 同一个手法）：
+
+| # | 走到哪 | 做什么 | 走完 `cur` |
+|---|---|---|---|
+| 1 | `declare_fn` → 第二趟 | 第一趟建函数 + entry 空壳，两个形参各是一个 `Value { kind: Param, ty: i32 }`；进第二趟时 `f`/`cur` 置成这个函数与 entry | entry |
+| 2 | 槽 | entry 里给 `a` / `b` 各一条 `Alloca` + `Store`，再给有值的 `if` 开一条值槽 | entry |
+| 3 | 条件 | `new_block` ×3 建 then / else / join 空壳；降 `a > b`：两条 `Load` + 一条 `Icmp` | entry |
+| 4 | 收口 | `close(CondBr { cond, then, else })`；`goto(then)` | then |
+| 5 | then | 体是 `a` ⇒ 一条 `Load` + 一条 `Store` 写进值槽；`close(Br(join))` | else |
+| 6 | else | 同理，`Load` `b` 再 `Store`；`close(Br(join))` | join |
+| 7 | join | 函数尾就是这个值 ⇒ `Load` 出槽、`close(Ret(Some(那个 load)))` | — |
+
+```llvm
+define internal i32 @__rx.max(i32 %0, i32 %1) {   ; %0 = a, %1 = b
+entry:
+  %2 = alloca i32, align 4            ; a 的槽
+  store i32 %0, ptr %2, align 4
+  %3 = alloca i32, align 4            ; b 的槽
+  store i32 %1, ptr %3, align 4
+  %4 = alloca i32, align 4            ; if 的值槽
+  %5 = load i32, ptr %2, align 4
+  %6 = load i32, ptr %3, align 4
+  %7 = icmp sgt i32 %5, %6            ; a > b
+  br i1 %7, label %bb1, label %bb2
+bb1:                                  ; then
+  %8 = load i32, ptr %2, align 4
+  store i32 %8, ptr %4, align 4
+  br label %bb3
+bb2:                                  ; else
+  %9 = load i32, ptr %3, align 4
+  store i32 %9, ptr %4, align 4
+  br label %bb3
+bb3:                                  ; join
+  %10 = load i32, ptr %4, align 4
+  ret i32 %10
+}
+```
+
+**mem2reg 之后**——槽被提升，`join` 里长出 φ，**它的两个入边正是那两个形参值**：
+
+```llvm
+define internal i32 @__rx.max(i32 %0, i32 %1) {
+entry:
+  %2 = icmp sgt i32 %0, %1
+  br i1 %2, label %bb1, label %bb2
+bb1:
+  br label %bb3
+bb2:
+  br label %bb3
+bb3:
+  %3 = phi i32 [ %0, %bb1 ], [ %1, %bb2 ]
+  ret i32 %3
+}
+```
+
+**② `main`——`let` 与"没有值的 `if`"**：
+
+| # | 走到哪 | 做什么 | 走完 `cur` |
+|---|---|---|---|
+| 1 | `declare_fn` → 第二趟 | 第一趟建函数 + entry 空壳（`main` 无参）；进第二趟时 `f`/`cur` 置成这个函数与 entry | entry |
+| 2 | `let x = max(1, 2)` | entry 里一条 `Alloca` 当 `x` 的家；降初值：实参是常量、直接当操作数 ⇒ 只有一条 `Call`；一条 `Store` 落笔 | entry |
+| 3 | `if` 的条件 | `new_block` ×2 建 then / join；降 `x < 3`：`x` 在 `vars` 里 ⇒ `Load` 一次 + `Icmp` | entry |
+| 4 | 收口 | `close(CondBr { … })`；`goto(then)` | then |
+| 5 | then | `println_i32(x)`：`Load` + `Call`；`close(Br(join))` | join |
+| 6 | 函数尾 | 尾表达式是 `()` ⇒ `close(Ret(None))` | join |
+
+```llvm
+define internal void @__rx.main() {
+entry:
+  %0 = alloca i32, align 4            ; x 的家（Alloca 恒在 entry）
+  %1 = call i32 @__rx.max(i32 1, i32 2)
+  store i32 %1, ptr %0, align 4       ; x = max(1, 2)
+  %2 = load i32, ptr %0, align 4      ; 条件里读 x
+  %3 = icmp slt i32 %2, i32 3         ; x < 3 ⇒ bool
+  br i1 %3, label %then, label %join  ; 真去 then、假去 join
+then:
+  %4 = load i32, ptr %0, align 4      ; 实参里再读一次 x
+  call void @println_i32(i32 %4)
+  br label %join
+join:
+  ret void
+}
+```
+
+**两个 `if` 的差别就是"有没有值"**：`max` 里它是函数尾、有值 ⇒ 开槽 + φ；`main` 里它是语句、类型 `()` ⇒ **不开槽、join 里也没有 φ**（而且 `x` 只有一处定义、支配两个使用点 ⇒ 提升后连 φ 的资格都没有）。同一个语法形式、不同的 IR 形状，判据是 sema 给的 `tables.exprs[e].ty_id`。
 
 **例 A：struct + 方法 + `Box`**（sema 如何走到、侧表填了哪些格，完整走查看 [`arch-phase2.md`](arch-phase2.md) §2.5）：
 
@@ -1061,33 +1615,93 @@ fn main() {
 }
 ```
 
-降下来长什么样（`p` 是聚合 ⇒ 住内存；`b` 是标量 ⇒ 也先住内存，mem2reg 之后变成 SSA 值）：
-
-| Rx | IR（alloca 形态） |
-|---|---|
-| `let p = Point {…}` | `%p = alloca %struct.Point, align 4` + 每条字段一对 `gep`/`store` |
-| `p.sum()` | `%s = call i32 @__rx_Point_sum(ptr %p)`：`lower_place(p)` 的结果直接当实参 |
-| `Box::new(5)` | `%b = call ptr @__rx_alloc(i32 4, i32 4)` + `store i32 5, ptr %b, align 4` |
-| `*b` | `load i32, ptr %b, align 4` |
+降下来的完整形态（`p` 是聚合 ⇒ 住内存；`b` 是标量 ⇒ 也先住内存，mem2reg 之后变成 SSA 值）。**值的名字按 `ValueId` 编号发**（`%0, %1, …`）——IR 里不存源码变量名（§2.2.2「不存更多」），源码的对应关系只体现在注释里：
 
 ```llvm
 target datalayout = "e-m:e-p:32:32-i64:64-n32-S128"
 target triple = "riscv32-unknown-none-elf"
+
 %struct.Point = type { i32, i32 }
+
 @.fmt_int_nl = private unnamed_addr constant [4 x i8] c"%d\0A\00"
+
 declare i32 @printf(ptr, ...)
 declare ptr @malloc(i32)
-define internal i32 @__rx_Point_sum(ptr %self) { … gep/load ×2 → add → ret … }
-define internal void @__rx_source_main()      { … alloca %p + 2×(gep,store) → __rx_alloc + store 5 → call sum → load → add → call println_i32 … }
-define i32 @main() { call void @__rx_source_main(); ret i32 0 }
+
+define ptr @__rx_alloc(i32 %0, i32 %1) {          ; Box / Vec 的分配器：malloc 包一层
+entry:
+  %2 = call ptr @malloc(i32 %0)
+  ret ptr %2
+}
+
+define void @println_i32(i32 %0) {
+entry:
+  %1 = call i32 @printf(ptr @.fmt_int_nl, i32 %0)
+  ret void
+}
+
+define internal i32 @__rx.Point.sum(ptr %0) {     ; impl Point { fn sum(&self) -> i32 }
+entry:
+  %1 = getelementptr %struct.Point, ptr %0, i32 0, i32 0    ; self.x
+  %2 = load i32, ptr %1, align 4
+  %3 = getelementptr %struct.Point, ptr %0, i32 0, i32 1    ; self.y
+  %4 = load i32, ptr %3, align 4
+  %5 = add i32 %2, %4
+  ret i32 %5
+}
+
+define internal void @__rx.main() {        ; fn main()
+entry:
+  %0 = alloca %struct.Point, align 4              ; let p = Point { x: 3, y: 4 };
+  %1 = getelementptr %struct.Point, ptr %0, i32 0, i32 0
+  store i32 3, ptr %1, align 4
+  %2 = getelementptr %struct.Point, ptr %0, i32 0, i32 1
+  store i32 4, ptr %2, align 4
+  %3 = alloca ptr, align 4                        ; let b = Box::<i32>::new(5);
+  %4 = call ptr @__rx_alloc(i32 4, i32 4)
+  store i32 5, ptr %4, align 4
+  store ptr %4, ptr %3, align 4
+  %5 = call i32 @__rx.Point.sum(ptr %0)           ; p.sum()：lower_place(p) 的结果直接当实参
+  %6 = load ptr, ptr %3, align 4                  ; *b
+  %7 = load i32, ptr %6, align 4
+  %8 = add i32 %5, %7                             ; p.sum() + *b
+  call void @println_i32(i32 %8)
+  ret void
+}
+
+define i32 @main() {                              ; C 入口包装，见下第 1 条
+entry:
+  call void @__rx.main()
+  ret i32 0
+}
+```
+
+同一份程序 mem2reg 之后——只有 `__rx.main` 变了：`%0` 的类型是聚合、不提升；`%3` 的指针只被 `load`/`store` 用过、被提升掉：
+
+```llvm
+define internal void @__rx.main() {
+entry:
+  %0 = alloca %struct.Point, align 4
+  %1 = getelementptr %struct.Point, ptr %0, i32 0, i32 0
+  store i32 3, ptr %1, align 4
+  %2 = getelementptr %struct.Point, ptr %0, i32 0, i32 1
+  store i32 4, ptr %2, align 4
+  %3 = call ptr @__rx_alloc(i32 4, i32 4)         ; %b 的 alloca / store / load 三条全没了
+  store i32 5, ptr %3, align 4
+  %4 = call i32 @__rx.Point.sum(ptr %0)
+  %5 = load i32, ptr %3, align 4
+  %6 = add i32 %4, %5
+  call void @println_i32(i32 %6)
+  ret void
+}
 ```
 
 **这份形状就是 printer 的事实规格**（逐条对照 [`tests/custom/hello.ll`](../tests/custom/hello.ll)，我们唯一跑通过的样本），四条钉死：
 
 1. **`main` 是"内部源函数 + C 入口包装"两层**：源码 `main` 可以被递归调用，规范要求那种调用"target the internal source function and use its ordinary unit-returning calling convention" ⇒ 不能把 `@main` 直接当源码函数用。
-2. **内建包装由我们自己发**（`__rx_alloc` 是 `malloc` 包一层，加三个 `print*` / `get_i32` 包装），**只发用到的**：backend 规范明确允许 call REIMU `malloc`；发出的 `.ll` 自足，一条 `clang` 命令就能跑，不需要额外的 `runtime.s`。
+2. **内建包装由我们自己发**（`__rx_alloc` 是 `malloc` 包一层，加三个 `print*` / `get_i32` 包装），**只发用到的**——**由 lowering 在首次用到时发进 `Module`**（§2.2.3），printer 与后端都只是照打/照译：backend 规范明确允许 call REIMU `malloc`；发出的 `.ll` 自足，一条 `clang` 命令就能跑，不需要额外的 `runtime.s`。
 3. **不透明 `ptr`**（不是 `i32*`）；`alloca` / `load` / `store` **一律带 `align`**；`triple` 与 `datalayout` 逐字如上。
-4. **全局名是 mangle 后的 `String`**（§2.2.2）：`__rx_` + 所属类型名 + `_` + 方法名；自由函数就是 `__rx_` + 名。
+4. **全局名是 mangle 后的 `String`**（规则与防撞证明在 §2.2.3）：源码来的符号一律 `__rx.` + 名（方法再带所属类型名，`__rx.Point.sum`）；ABI 那批逐字照抄。
 
 **例 B**（`Vec` 索引的元素地址链、聚合搬家与 `Memcpy` 的打印选择）与例 A 的逐格走查见 [`arch-phase2.md`](arch-phase2.md) §2.5。
 

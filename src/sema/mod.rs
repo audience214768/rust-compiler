@@ -5,12 +5,11 @@ use crate::frontend::Span;
 use crate::frontend::ast::{
     self, AssignOp, Ast, ConstValueKind, ExprKind, ItemId, ItemKind, Lit, PathIdentSegment, StmtId, StmtKind, TypeKind, BinOp, Derive
 };
-use crate::frontend::lexer::base_and_digits_at;
 use error::*;
 use std::cmp::max;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use tables::{Checked, Coercion, PlaceMut, Tables, TyId, Category};
+use tables::{TyId, Checked, Coercion, PlaceMut, Tables, Category};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ScopeId(pub usize);
@@ -161,6 +160,7 @@ impl LoopInfo {
 }
 
 pub struct StructDef {
+    pub name: String, 
     pub span: Span,
     pub fields: Vec<(String, TyId)>,
     pub offsets: Vec<u32>,
@@ -212,7 +212,7 @@ impl TyArena {
         StructId(self.structs.len() - 1)
     }
 
-    fn intern(&mut self, kind: TyKind) -> TyId {
+    pub fn intern(&mut self, kind: TyKind) -> TyId {
         //struct不需要单独intern，在new_struct里面已经调用了
         if self.interner.contains_key(&kind) {
             self.interner[&kind]
@@ -228,8 +228,31 @@ impl TyArena {
         self.struct_ty[s.0]
     }
 
-    fn new_struct(&mut self, span: Span, derives: HashSet<Derive>) -> (StructId, TyId) {
+    pub fn struct_def(&self, s: StructId) -> &StructDef {
+        &self.structs[s.0]
+    }
+
+    pub fn kind_of(&self, ty: TyId) -> TyKind {
+        self.kinds[ty.0]
+    }
+
+    pub fn is_scalar(&self, ty: TyId) -> bool {
+        let kind = self.kinds[ty.0];
+        self.size_of(ty) != 0
+            && !matches!(kind, TyKind::Array { .. } | TyKind::Struct(_) | TyKind::Vec(_))
+    }
+
+    pub fn size_of(&self, ty: TyId) -> u32 {
+        self.layouts[ty.0].expect("check 已算过全部布局").size
+    }
+
+    pub fn align_of(&self, ty: TyId) -> u32 {
+        self.layouts[ty.0].expect("check 已算过全部布局").align
+    }
+
+    fn new_struct(&mut self, name: String, span: Span, derives: HashSet<Derive>) -> (StructId, TyId) {
         let struct_id = self.push_struct(StructDef {
+            name,
             span,
             fields: Vec::new(),
             offsets: Vec::new(),
@@ -245,7 +268,6 @@ impl TyArena {
         self.structs[s.0].fields = fields;
     }
 
-    /// 能力表（`builtin-traits.md`）：struct 只看自己声明了什么、不往字段里递归，递归类型因此天然终止
     fn capable(&self, ty: TyId, d: Derive) -> bool {
         match self.kinds[ty.0] {
             TyKind::I32 | TyKind::U32 | TyKind::Isize | TyKind::Usize | TyKind::Bool | TyKind::Unit => true,
@@ -395,7 +417,7 @@ impl TyArena {
                 if s == t {
                     Some(Coercion::MutToShared) // `&mut T` → `&T`，同一层里换引用
                 } else {
-                    Some(Coercion::RefToInner) // 走到内层 place 再借用
+                    Some(Coercion::RefToInner { from }) // 走到内层 place 再借用
                 }
             }
             _ => None,
@@ -449,11 +471,9 @@ struct Sema<'a> {
     loops: Vec<LoopInfo>,
     cur_ret: Option<TyId>,
     cur_self: Option<StructId>,
-    struct_items: Vec<ItemId>,
-    fn_sig: HashMap<ItemId, FnSig>,
     assoc: HashMap<StructId, HashMap<&'a str, ValueSym>>,
-    value_to_impl: HashMap<ItemId, StructId>,
     const_color: HashMap<ItemId, Color>,
+    struct_items: Vec<ItemId>, // 桥：下标即 StructId，值是 struct 项；2a 造壳时 push，第 3 步填字段时读
 }
 
 pub fn check(ast: &Ast, src: &[u8]) -> Result<Checked, SemError> {
@@ -470,11 +490,9 @@ pub fn check(ast: &Ast, src: &[u8]) -> Result<Checked, SemError> {
         loops: Vec::new(),
         cur_ret: None,
         cur_self: None,
-        struct_items: Vec::new(),
-        fn_sig: HashMap::new(),
         assoc: HashMap::new(),
-        value_to_impl: HashMap::new(),
         const_color: HashMap::new(),
+        struct_items: Vec::new(),
     };
     sema.run()?;
     Ok(Checked { tables: sema.tables, tys: sema.tys })
@@ -548,7 +566,7 @@ impl<'a> Sema<'a> {
                             span: item.span,
                         });
                     }
-                    let (_, type_id) = self.tys.new_struct(item.span, set);
+                    let (_, type_id) = self.tys.new_struct(struct_name.to_string(), item.span, set);
                     self.declare_type(struct_name, TypeSym::Ty(type_id), item.span)?;
                     self.struct_items.push(*item_id);
                 }
@@ -579,7 +597,7 @@ impl<'a> Sema<'a> {
             let ty_id = self.resolve_type(target)?;
             if let TyKind::Struct(struct_id) = self.tys.kinds[ty_id.0] {
                 for item_id in items.iter() {
-                    self.value_to_impl.insert(*item_id, struct_id);
+                    self.tables.value_to_impl.insert(*item_id, struct_id);
                     let item = &self.ast.items[(*item_id).0];
                     match &item.kind {
                         ItemKind::Const { name, .. } => {
@@ -658,6 +676,7 @@ impl<'a> Sema<'a> {
             if let Some(&ValueSym::Fn(item_id)) = self.assoc.get(&struct_id).and_then(|m| m.get(name))
             {
                 if self
+                    .tables
                     .fn_sig
                     .get(&item_id)
                     .is_some_and(|s| s.recv.is_some_and(|r| r.ty == cand))
@@ -675,6 +694,7 @@ impl<'a> Sema<'a> {
     }
 
     fn finish_structs(&mut self) -> Result<(), SemError> {
+        debug_assert_eq!(self.struct_items.len(), self.tys.structs.len());
         for i in 0..self.struct_items.len() {
             let item = &self.ast.items[self.struct_items[i].0];
             if let ItemKind::Struct { fields, .. } = &item.kind
@@ -878,13 +898,9 @@ impl<'a> Sema<'a> {
         }
     }
 
-    fn eval_int_literal(
-        &mut self,
-        digits: Span,
-        suffix: Option<Span>,
-        expected: Option<TyId>,
-    ) -> (i64, TyId) {
-        let ty = match suffix {
+    /// 整数字面量的类型：后缀 → 期望类型 → `i32` 兜底。值由 parser 算好，这里不管。
+    fn lit_ty(&mut self, suffix: Option<Span>, expected: Option<TyId>) -> TyId {
+        match suffix {
             Some(s) => {
                 let kind = match self.text(s) {
                     "i32" => TyKind::I32,
@@ -904,23 +920,7 @@ impl<'a> Sema<'a> {
                 });
                 int_expected.unwrap_or_else(|| self.tys.intern(TyKind::I32))
             }
-        };
-
-        let run = self.text(digits).as_bytes();
-        let (base, digits_at) = base_and_digits_at(run);
-        let radix = base.radix() as i64;
-        let mut num: i64 = 0;
-        for &b in &run[digits_at..] {
-            let digit = match b {
-                b'_' => continue,
-                b'0'..=b'9' => b - b'0',
-                b'a'..=b'f' => b - b'a' + 10,
-                b'A'..=b'F' => b - b'A' + 10,
-                _ => unreachable!("lexer 已经验过字面量合法"),
-            };
-            num = num.wrapping_mul(radix).wrapping_add(digit as i64);
         }
-        (num, ty)
     }
 
     fn eval_const_value(
@@ -933,9 +933,8 @@ impl<'a> Sema<'a> {
         let span = node.span;
         Ok(match node.kind {
             ConstValueKind::Bool(b) => (ConstVal::Bool(b), self.tys.intern(TyKind::Bool)),
-            ConstValueKind::Int { digits, suffix } => {
-                let (n, ty) = self.eval_int_literal(digits, suffix, expected);
-                (ConstVal::Int(n), ty)
+            ConstValueKind::Int { suffix, value, .. } => {
+                (ConstVal::Int(value), self.lit_ty(suffix, expected))
             }
             ConstValueKind::Paren { inner } => self.eval_const_value(inner, expected)?,
             ConstValueKind::Neg { operand } => {
@@ -1053,6 +1052,7 @@ impl<'a> Sema<'a> {
         match sym {
             ValueSym::Builtin(builtin) => Ok(builtin.sig(&mut self.tys)),
             ValueSym::Fn(item_id) => self
+                .tables
                 .fn_sig
                 .get(&item_id)
                 .cloned()
@@ -1128,7 +1128,7 @@ impl<'a> Sema<'a> {
             Some(ty) => self.resolve_type(ty)?,
             None => self.tys.intern(TyKind::Unit),
         };
-        self.fn_sig.insert(item_id, FnSig { recv, params, ret });
+        self.tables.fn_sig.insert(item_id, FnSig { recv, params, ret });
         Ok(())
     }
 
@@ -1295,21 +1295,6 @@ impl<'a> Sema<'a> {
         self.tables.exprs[expr_id.0].coercion = Some(coercion);
         self.typed(expr_id, ty)?;
         Ok(())
-    }
-
-    fn block_tail_expr(&self, block_id: ast::BlockId) -> Option<ast::ExprId> {
-        let last = *self.ast.blocks[block_id.0].stmts.last()?;
-        match self.ast.stmts[last.0].kind {
-            StmtKind::Expr { expr, semi: false } => Some(expr),
-            _ => None,
-        }
-    }
-
-    fn result_expr(&self, expr_id: ast::ExprId) -> Option<ast::ExprId> {
-        match self.ast.exprs[expr_id.0].kind {
-            ExprKind::Block(block_id) => self.block_tail_expr(block_id),
-            _ => Some(expr_id),
-        }
     }
 
     fn check_cond(&mut self, cond: ast::ExprId) -> Result<(), SemError> {
@@ -1567,8 +1552,8 @@ impl<'a> Sema<'a> {
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 expect_ty_id
             }
-            ExprKind::Block(block_id) => {
-                let ty_id = self.check_block(*block_id, expected)?;
+            ExprKind::Block { .. } => {
+                let ty_id = self.check_block(expr_id, expected)?;
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 ty_id
             }
@@ -1615,9 +1600,9 @@ impl<'a> Sema<'a> {
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 self.tys.intern(TyKind::Never)
             }
-            ExprKind::Loop(block_id) => {
+            ExprKind::Loop(body) => {
                 self.loops.push(LoopInfo::new(expected));
-                let body_ty = self.check_block(*block_id, Some(self.tys.interner[&TyKind::Unit]))?;
+                let body_ty = self.check_block(*body, Some(self.tys.interner[&TyKind::Unit]))?;
                 if self.tys.coerce(body_ty, self.tys.interner[&TyKind::Unit]).is_none() {
                     return Err(SemError {
                         kind: SemErrorKind::InvalidLoopBody,
@@ -1649,7 +1634,6 @@ impl<'a> Sema<'a> {
                 }
             }
             ExprKind::While { cond, body } => {
-                // 条件里新起的循环才归它管：条件期间把外层循环栈摘掉
                 let outer = std::mem::take(&mut self.loops);
                 self.check_cond(*cond)?;
                 self.loops = outer;
@@ -1716,9 +1700,9 @@ impl<'a> Sema<'a> {
                 self.tables.exprs[expr_id.0].res = self.tables.exprs[inner.0].res;
                 ty_id
             }
-            ExprKind::If { cond, then_block, else_branch } => {
+            ExprKind::If { cond, then_branch, else_branch } => {
                 self.check_cond(*cond)?;
-                let then_ty = self.check_block(*then_block, expected)?;
+                let then_ty = self.check_expr(*then_branch, expected)?;
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 match else_branch {
                     None => self.tys.intern(TyKind::Unit),
@@ -1732,17 +1716,8 @@ impl<'a> Sema<'a> {
                         };
                         for (k, c) in adjust.iter().enumerate() {
                             let Some(c) = c else { continue };
-                            let result = if k == 0 {
-                                self.block_tail_expr(*then_block)
-                            } else {
-                                self.result_expr(*else_expr)
-                            };
-                            if let Some(result) = result {
-                                self.adjust_result(result, ty, *c)?;
-                                if k == 1 && result.0 != else_expr.0 {
-                                    self.typed(*else_expr, ty)?;
-                                }
-                            }
+                            let branch = if k == 0 { *then_branch } else { *else_expr };
+                            self.adjust_result(branch, ty, *c)?;
                         }
                         ty
                     }
@@ -1771,10 +1746,7 @@ impl<'a> Sema<'a> {
             ExprKind::Lit(lit) => {
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 match lit {
-                    Lit::Int { digits, suffix } => {
-                        let (_, ty_id) = self.eval_int_literal(*digits, *suffix, expected);
-                        ty_id
-                    }
+                    Lit::Int { suffix, .. } => self.lit_ty(*suffix, expected),
                     Lit::Bool(_) => {
                         self.tys.interner[&TyKind::Bool]
                     }
@@ -1883,7 +1855,7 @@ impl<'a> Sema<'a> {
                     }
                 };
                 if let TyKind::Ref { mutable, inner } = self.tys.kinds[cand.0] {
-                    if inner == base { // 这里的ref可能是本来的recv就是ref，这样就不用类型转换了，但也可能是候选链里加入的&T
+                    if inner == base { // 这里的ref可能是本来的recv就是ref(比如存在 impl &T)，这样就不用类型转换了，但也可能是候选链里加入的&T
                         self.tables.exprs[recv.0].coercion =
                             Some(if mutable { Coercion::AutoRefMut } else { Coercion::AutoRef });
                     }
@@ -2008,18 +1980,24 @@ impl<'a> Sema<'a> {
         }
     }
 
+    /// `block` 是一个块表达式节点（`ExprKind::Block`）：块位置一律由 `parse_block` 产出
     fn check_block(
         &mut self,
-        block_id: ast::BlockId,
+        block: ast::ExprId,
         expected: Option<TyId>,
     ) -> Result<TyId, SemError> {
-        if self.ast.blocks[block_id.0].stmts.is_empty() {
-            return Ok(self.tys.intern(TyKind::Unit));
+        let ast = self.ast; // 取共享引用本身（不是借 self）⇒ 下面的 stmts 活得比 &mut self 长
+        let ExprKind::Block { stmts } = &ast.exprs[block.0].kind else {
+            unreachable!("块位置必须由 parse_block 产出")
+        };
+        if stmts.is_empty() {
+            let unit = self.tys.intern(TyKind::Unit);
+            return self.typed(block, unit);
         }
         self.push_scope();
         let mut exit_early = false;
-        for i in 0..self.ast.blocks[block_id.0].stmts.len() - 1 {
-            let stmt_id = self.ast.blocks[block_id.0].stmts[i];
+        for i in 0..stmts.len() - 1 {
+            let stmt_id = stmts[i];
             let ty_id = self.check_stmt(stmt_id)?;
             let never = self.tys.intern(TyKind::Never);
             if ty_id == never {
@@ -2032,18 +2010,16 @@ impl<'a> Sema<'a> {
                 });
             }
         }
-        let last = *self.ast.blocks[block_id.0].stmts.last().unwrap();
+        let last = *stmts.last().unwrap();
         let ty_id = match self.ast.stmts[last.0].kind {
             StmtKind::Expr { expr, semi: false } => self.check_expr(expr, expected),
             _ => self.check_stmt(last),
         }?;
         self.pop_scope();
         let never = self.tys.intern(TyKind::Never);
-        if exit_early || ty_id == never {
-            Ok(never)
-        } else {
-            Ok(ty_id)
-        }
+        let ty_id = if exit_early || ty_id == never { never } else { ty_id };
+        // 块自身也是一个表达式：loop/while 体会绕过 `check_expr` 直接进来，lowering 要它的类型。
+        self.typed(block, ty_id)
     }
 
     fn check_fn(&mut self, item_id: ItemId) -> Result<(), SemError> {
@@ -2054,7 +2030,7 @@ impl<'a> Sema<'a> {
                     span: self.ast.items[item_id.0].span,
                 });
             }
-            self.cur_ret = Some(self.fn_sig[&item_id].ret);
+            self.cur_ret = Some(self.tables.fn_sig[&item_id].ret);
             self.push_scope();
             if recv.is_some() {
                 self.declare_value("self", ValueSym::Local(BindingId::Recv(item_id)), self.ast.items[item_id.0].span)?;
@@ -2144,9 +2120,9 @@ impl<'a> Sema<'a> {
         self.declare_impls()?;
         self.check_consts()?;
         self.finish_structs()?;
-        self.check_layouts()?;
         self.check_fn_sigs()?;
         self.check_crate()?;
+        self.check_layouts()?;
         Ok(())
     }
 }
@@ -2166,10 +2142,10 @@ mod tests {
         let mut tys = TyArena::new();
         let int = tys.intern(TyKind::I32);
 
-        let (b_id, b_ty) = tys.new_struct(span(), HashSet::new());
+        let (b_id, b_ty) = tys.new_struct("B".to_string(), span(), HashSet::new());
         tys.finish_struct(b_id, vec![("x".to_string(), int)]);
 
-        let (a_id, a_ty) = tys.new_struct(span(), HashSet::new());
+        let (a_id, a_ty) = tys.new_struct("A".to_string(), span(), HashSet::new());
         tys.finish_struct(a_id, vec![("p".to_string(), b_ty), ("q".to_string(), b_ty)]);
 
         let layout = tys.layout_of(a_ty).unwrap();
@@ -2193,9 +2169,9 @@ mod tests {
 
         assert_eq!(tys.coerce(i32_ty, i32_ty), Some(Coercion::Identity));
         assert_eq!(tys.coerce(mut_i32, sh_i32), Some(Coercion::MutToShared));
-        assert_eq!(tys.coerce(sh_box, sh_i32), Some(Coercion::RefToInner));
-        assert_eq!(tys.coerce(mut_box, mut_i32), Some(Coercion::RefToInner));
-        assert_eq!(tys.coerce(sh_mut_i32, sh_i32), Some(Coercion::RefToInner));
+        assert_eq!(tys.coerce(sh_box, sh_i32), Some(Coercion::RefToInner { from: sh_box }));
+        assert_eq!(tys.coerce(mut_box, mut_i32), Some(Coercion::RefToInner { from: mut_box }));
+        assert_eq!(tys.coerce(sh_mut_i32, sh_i32), Some(Coercion::RefToInner { from: sh_mut_i32 }));
         assert_eq!(tys.coerce(never, sh_box), Some(Coercion::Never));
     }
 
@@ -2264,7 +2240,10 @@ mod tests {
         let ItemKind::Fn { body, .. } = ast.items[ast.root[0].0].kind else {
             panic!("根项不是函数");
         };
-        let StmtKind::Let { init, .. } = ast.stmts[ast.blocks[body.0].stmts[n].0].kind else {
+        let ExprKind::Block { stmts } = &ast.exprs[body.0].kind else {
+            panic!("函数体不是块表达式");
+        };
+        let StmtKind::Let { init, .. } = ast.stmts[stmts[n].0].kind else {
             panic!("第 {n} 条语句不是 `let`");
         };
         init
@@ -2306,45 +2285,57 @@ mod tests {
         assert_eq!(checked.tables.exprs[elems[1].0].coercion, None);
     }
 
-    /// 块尾那条表达式
-    fn tail_of(ast: &Ast, block: ast::BlockId) -> ast::ExprId {
-        let last = *ast.blocks[block.0].stmts.last().unwrap();
+    /// 块表达式（`ExprKind::Block`）的尾表达式
+    fn tail_of(ast: &Ast, block: ast::ExprId) -> ast::ExprId {
+        let ExprKind::Block { stmts } = &ast.exprs[block.0].kind else {
+            panic!("不是块表达式");
+        };
+        let last = *stmts.last().unwrap();
         let StmtKind::Expr { expr, .. } = ast.stmts[last.0].kind else {
             panic!("块尾不是表达式语句");
         };
         expr
     }
 
-    /// `if` 的 LUB 回填：转换记在**产值的那一步**（块的尾表达式）上。
-    /// `else` 分支被解析器包成了块表达式（它自己也是个节点），类型跟着改成转换后的；
-    /// `then` 分支在 AST 里是裸的 `BlockId`，没有节点，只有它的尾表达式。
+    /// `if` 的 LUB 回填：转换记在**分支表达式自己**身上（两侧都是块表达式节点），
+    /// 块尾保留它自己的类型、不被动过。
     #[test]
-    fn if_lub_backfills_the_value_producing_expr() {
+    fn if_lub_backfills_the_branch_expr() {
         let (ast, checked) = check_src(
             b"fn main() { let mut a = 1; let mut b = 2; let c = true; \
               let x = if c { &b } else { &mut a }; let y = if c { &mut b } else { &a }; }",
         );
-        // `x`：目标就是 then 的类型 ⇒ 转换落在 else 那边
-        let ExprKind::If { else_branch: Some(else_expr), .. } = ast.exprs[let_init(&ast, 3).0].kind
+        // `x`：目标就是 then 的类型 ⇒ 转换落在 else 分支节点上
+        let ExprKind::If { then_branch: x_then, else_branch: Some(else_expr), .. } =
+            ast.exprs[let_init(&ast, 3).0].kind
         else {
             panic!("初值不是带 else 的 if");
         };
-        let ExprKind::Block(else_block) = ast.exprs[else_expr.0].kind else {
-            panic!("else 分支不是块表达式");
-        };
-        let else_tail = tail_of(&ast, else_block);
-        let sh_i32 = checked.tables.exprs[else_tail.0].ty_id.unwrap();
+        let sh_i32 = checked.tables.exprs[else_expr.0].ty_id.unwrap();
         assert!(matches!(checked.tys.kinds[sh_i32.0], TyKind::Ref { mutable: false, .. }));
-        assert_eq!(checked.tables.exprs[else_tail.0].coercion, Some(Coercion::MutToShared));
-        assert_eq!(checked.tables.exprs[else_expr.0].ty_id, Some(sh_i32)); // 包着它的块节点也跟着换型
+        assert_eq!(checked.tables.exprs[else_expr.0].coercion, Some(Coercion::MutToShared));
+        assert_eq!(checked.tables.exprs[x_then.0].ty_id, Some(sh_i32)); // then 本来就同型
+        assert_eq!(checked.tables.exprs[x_then.0].coercion, None);
+        // else 的块尾没被动过：还是 `&mut i32`
+        let else_tail = tail_of(&ast, else_expr);
+        let mut_i32 = checked.tables.exprs[else_tail.0].ty_id.unwrap();
+        assert!(matches!(checked.tys.kinds[mut_i32.0], TyKind::Ref { mutable: true, .. }));
+        assert_eq!(checked.tables.exprs[else_tail.0].coercion, None);
 
-        // `y`：step 2 把目标换成 else 的类型 ⇒ 转换落在 then 那边（它没有节点，只有尾）
-        let ExprKind::If { then_block, .. } = ast.exprs[let_init(&ast, 4).0].kind else {
-            panic!("初值不是 if");
+        // `y`：换目标换成 else 的类型 ⇒ 转换落在 then 分支节点上
+        let ExprKind::If { then_branch: y_then, else_branch: Some(y_else), .. } =
+            ast.exprs[let_init(&ast, 4).0].kind
+        else {
+            panic!("初值不是带 else 的 if");
         };
-        let then_tail = tail_of(&ast, then_block);
-        assert_eq!(checked.tables.exprs[then_tail.0].ty_id, Some(sh_i32));
-        assert_eq!(checked.tables.exprs[then_tail.0].coercion, Some(Coercion::MutToShared));
+        assert_eq!(checked.tables.exprs[y_then.0].ty_id, Some(sh_i32));
+        assert_eq!(checked.tables.exprs[y_then.0].coercion, Some(Coercion::MutToShared));
+        assert_eq!(checked.tables.exprs[y_else.0].ty_id, Some(sh_i32));
+        assert_eq!(checked.tables.exprs[y_else.0].coercion, None);
+        // then 的块尾同样没被动过
+        let then_tail = tail_of(&ast, y_then);
+        assert_eq!(checked.tables.exprs[then_tail.0].ty_id, Some(mut_i32));
+        assert_eq!(checked.tables.exprs[then_tail.0].coercion, None);
     }
 
     /// P2-8：点号调用借出去的那一层（autoref）记在接收者身上
@@ -2390,7 +2381,7 @@ mod tests {
     #[test]
     fn self_containing_struct_is_a_layout_cycle() {
         let mut tys = TyArena::new();
-        let (bad_id, bad_ty) = tys.new_struct(span(), HashSet::new());
+        let (bad_id, bad_ty) = tys.new_struct("Bad".to_string(), span(), HashSet::new());
         tys.finish_struct(bad_id, vec![("next".to_string(), bad_ty)]);
 
         let err = tys.layout_of(bad_ty).unwrap_err();
@@ -2404,6 +2395,7 @@ mod tests {
         let mut tys = TyArena::new();
         let int = tys.intern(TyKind::I32);
         let (node_id, node_ty) = tys.new_struct(
+            "Node".to_string(),
             span(),
             HashSet::from([Derive::Clone, Derive::PartialEq]),
         );

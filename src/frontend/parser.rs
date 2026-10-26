@@ -1,6 +1,6 @@
 use super::ast::*;
 use super::error::{FrontendError, FrontendErrorKind, SyntaxErrorKind};
-use super::lexer::{int_literal_suffix, lex_all};
+use super::lexer::{int_literal_suffix, lex_all, parse_int_digits};
 use super::token::{Span, Token, TokenKind};
 
 use std::vec::Vec;
@@ -256,11 +256,6 @@ impl Parser<'_> {
         ExprId(self.ast.exprs.len() - 1)
     }
 
-    fn push_block(&mut self, stmts: Vec<StmtId>, span: Span) -> BlockId {
-        self.ast.blocks.push(Block { stmts, span });
-        BlockId(self.ast.blocks.len() - 1)
-    }
-
     fn push_stmt(&mut self, kind: StmtKind, span: Span) -> StmtId {
         self.ast.stmts.push(Stmt { kind, span });
         StmtId(self.ast.stmts.len() - 1)
@@ -465,14 +460,12 @@ impl Parser<'_> {
         let start = self.mark();
         self.bump();
         let cond = self.parse_expr_bp(0, Restrictions::CONDITION)?.0;
-        let then_block = self.parse_block()?;
+        let then_branch = self.parse_block()?;
         let else_branch = if self.eat(TokenKind::Else) {
             if self.at(TokenKind::If) {
                 Some(self.parse_if()?)
             } else {
-                let b = self.parse_block()?;
-                let span = self.ast.blocks[b.0].span;
-                Some(self.push_expr(ExprKind::Block(b), span))
+                Some(self.parse_block()?)
             }
         } else {
             None
@@ -481,7 +474,7 @@ impl Parser<'_> {
         Ok(self.push_expr(
             ExprKind::If {
                 cond,
-                then_block,
+                then_branch,
                 else_branch,
             },
             span,
@@ -508,13 +501,8 @@ impl Parser<'_> {
     }
 
     fn parse_block_form(&mut self) -> Result<Option<ExprId>, FrontendError> {
-        let start = self.mark();
         let e = match self.cur() {
-            TokenKind::LBrace => {
-                let b = self.parse_block()?;
-                let span = self.span_from(start);
-                self.push_expr(ExprKind::Block(b), span)
-            }
+            TokenKind::LBrace => self.parse_block()?,
             TokenKind::If => self.parse_if()?,
             TokenKind::While => self.parse_while()?,
             TokenKind::Loop => self.parse_loop()?,
@@ -604,7 +592,8 @@ impl Parser<'_> {
             TokenKind::IntLiteral => {
                 let t = self.bump();
                 let (digits, suffix) = self.split_int_span(t.span);
-                ExprKind::Lit(Lit::Int { digits, suffix })
+                let value = parse_int_digits(self.text(digits));
+                ExprKind::Lit(Lit::Int { digits, suffix, value })
             }
             TokenKind::True => {
                 self.bump();
@@ -889,13 +878,13 @@ impl Parser<'_> {
         }
         Ok(stmts)
     }
-    fn parse_block(&mut self) -> Result<BlockId, FrontendError> {
+    fn parse_block(&mut self) -> Result<ExprId, FrontendError> {
         let block_start = self.mark();
         self.expect(TokenKind::LBrace)?;
         let stmts = self.parse_stmts()?;
         self.expect(TokenKind::RBrace)?;
         let span = self.span_from(block_start);
-        Ok(self.push_block(stmts, span))
+        Ok(self.push_expr(ExprKind::Block { stmts }, span))
     }
     fn parse_function(&mut self) -> Result<ItemKind, FrontendError> {
         self.expect(TokenKind::Fn)?;
@@ -1059,7 +1048,8 @@ impl Parser<'_> {
             TokenKind::IntLiteral => {
                 let t = self.bump();
                 let (digits, suffix) = self.split_int_span(t.span);
-                ConstValueKind::Int { digits, suffix }
+                let value = parse_int_digits(self.text(digits));
+                ConstValueKind::Int { digits, suffix, value }
             }
             TokenKind::True => {
                 self.bump();
@@ -1092,7 +1082,8 @@ impl Parser<'_> {
             TokenKind::IntLiteral => {
                 let t = self.bump();
                 let (digits, suffix) = self.split_int_span(t.span);
-                ConstValueKind::Int { digits, suffix }
+                let value = parse_int_digits(self.text(digits));
+                ConstValueKind::Int { digits, suffix, value }
             }
             TokenKind::LParen => {
                 self.bump();

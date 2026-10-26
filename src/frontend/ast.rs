@@ -4,9 +4,6 @@ use super::token::Span;
 #[derive(Copy, Clone, Debug)]
 pub struct ExprId(pub usize);
 
-#[derive(Copy, Clone, Debug)]
-pub struct BlockId(pub usize);
-
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct StmtId(pub usize);
 
@@ -57,6 +54,7 @@ pub enum ConstValueKind {
     Int {
         digits: Span,
         suffix: Option<Span>,
+        value: i64,
     },
     Bool(bool),
     Path(PathId),
@@ -105,7 +103,7 @@ pub enum ItemKind {
         recv: Option<Receiver>,
         params: Vec<Param>,
         ret: Option<TypeId>,
-        body: BlockId,
+        body: ExprId, // 函数体是块表达式
     },
     Struct {
         derives: Vec<Derive>,
@@ -152,16 +150,12 @@ pub struct Stmt {
 
 
 #[derive(Debug)]
-pub struct Block {
-    pub stmts: Vec<StmtId>,
-    pub span: Span,
-}
-
-#[derive(Debug)]
 pub enum Lit {
     Int {
         digits: Span,
         suffix: Option<Span>,
+        /// 数字体的值（parser 算好）：只由 token 文本决定，与类型无关。
+        value: i64,
     },
     Bool(bool),
 }
@@ -254,15 +248,17 @@ pub enum ExprKind {
     Continue,
     Break(Option<ExprId>),
     Return(Option<ExprId>),
-    Block(BlockId),
-    Loop(BlockId),
+    Block {
+        stmts: Vec<StmtId>,
+    },
+    Loop(ExprId), // 循环体是块表达式
     While {
         cond: ExprId,
-        body: BlockId,
+        body: ExprId,
     },
     If {
         cond: ExprId,
-        then_block: BlockId,
+        then_branch: ExprId,
         else_branch: Option<ExprId>, //in case of else if,expr include the block and the if
     }
 }
@@ -312,7 +308,6 @@ pub enum EntryRoot {
 pub struct Ast {
     pub items: Vec<Item>,
     pub root: Vec<ItemId>,
-    pub blocks: Vec<Block>,
     pub stmts: Vec<Stmt>,
     pub exprs: Vec<Expr>,
     pub types: Vec<Type>,
