@@ -49,6 +49,8 @@ pub struct ExprInfo {
     pub ty_id: Option<TyId>, //这个是转换后的
     pub cat: Option<Category>,
     pub coercion: Option<Coercion>,
+    /// 求值不完成正常终止（`!` 被 coercion 改写成目标类型后仍保留）
+    pub diverges: bool,
 }
 
 #[derive(Debug, Default)]

@@ -7,22 +7,22 @@ use crate::frontend::Span;
 use crate::sema::{TyArena, FnSig, StructId, TyKind};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ValueId(usize);
+pub struct ValueId(pub(crate) usize);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct InstId(usize);
+pub struct InstId(pub(crate) usize);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct FuncId(usize);
+pub struct FuncId(pub(crate) usize);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct BlockId(usize);
+pub struct BlockId(pub(crate) usize);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ConstId(usize);
+pub struct ConstId(pub(crate) usize);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct GlobalId(usize);
+pub struct GlobalId(pub(crate) usize);
 
 /// IR 的机器类型，与 `TyArena` 里的源码类型是两个类型空间。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -124,6 +124,26 @@ pub enum Terminator {
     },
 }
 
+impl Terminator {
+    /// 终结指令里的值操作数：只有 `ret` 的返回值和 `cond_br` 的条件。
+    pub fn operands(&self) -> Vec<ValueId> {
+        match self {
+            Terminator::Ret(Some(value)) => vec![*value],
+            Terminator::CondBr { cond, .. } => vec![*cond],
+            _ => Vec::new(),
+        }
+    }
+
+    /// 改写第 `index` 个值操作数；编号与 `operands()` 同序。
+    pub fn set_operand(&mut self, index: u32, value: ValueId) {
+        match self {
+            Terminator::Ret(Some(v)) if index == 0 => *v = value,
+            Terminator::CondBr { cond, .. } if index == 0 => *cond = value,
+            _ => {}
+        }
+    }
+}
+
 pub enum GepIndex {
     Const(i32),
     Value(ValueId),
@@ -192,10 +212,106 @@ pub enum InstKind {
         args: Vec<ValueId>,
     },
     Alloca(TyId),
+    /// 墓碑：被删指令的占位；无结果、无操作数，printer 跳过。
+    Nop,
     Memcpy {
-        dst: ValueId, 
-        src: ValueId, 
+        dst: ValueId,
+        src: ValueId,
         len: MemLen,
+    }
+}
+
+impl InstKind {
+    pub fn operands(&self) -> Vec<ValueId> {
+        match self {
+            InstKind::Phi { incomings } => incomings.iter().map(|(v, _)| *v).collect(),
+            InstKind::Binary { lhs, rhs, .. } | InstKind::Cmp { lhs, rhs, .. } => vec![*lhs, *rhs],
+            InstKind::Unary { value, .. } | InstKind::Zext { val: value } => vec![*value],
+            InstKind::Load(ptr) => vec![*ptr],
+            InstKind::Store { ptr, value } => vec![*ptr, *value],
+            InstKind::Gep { base, steps, .. } => {
+                let mut out = vec![*base];
+                out.extend(steps.iter().filter_map(|step| match step {
+                    GepIndex::Value(value) => Some(*value),
+                    GepIndex::Const(_) => None,
+                }));
+                out
+            }
+            InstKind::Call { callee, args } => {
+                let mut out = Vec::new();
+                if let Callee::Indirect(value) = callee {
+                    out.push(*value);
+                }
+                out.extend(args.iter().copied());
+                out
+            }
+            InstKind::Alloca(_) | InstKind::Nop => Vec::new(),
+            InstKind::Memcpy { dst, src, len } => {
+                let mut out = vec![*dst, *src];
+                if let MemLen::Value(value) = len {
+                    out.push(*value);
+                }
+                out
+            }
+        }
+    }
+
+    /// 改写第 `index` 个值操作数；编号与 `operands()` 同序。
+    pub fn set_operand(&mut self, index: u32, value: ValueId) {
+        match self {
+            InstKind::Phi { incomings } => incomings[index as usize].0 = value,
+            InstKind::Binary { lhs, rhs, .. } | InstKind::Cmp { lhs, rhs, .. } => {
+                if index == 0 {
+                    *lhs = value;
+                } else {
+                    *rhs = value;
+                }
+            }
+            InstKind::Unary { value: v, .. } | InstKind::Zext { val: v } => *v = value,
+            InstKind::Load(ptr) => *ptr = value,
+            InstKind::Store { ptr, .. } if index == 0 => *ptr = value,
+            InstKind::Store { value: v, .. } => *v = value,
+            InstKind::Gep { base, steps, .. } => {
+                if index == 0 {
+                    *base = value;
+                    return;
+                }
+                let mut k = 1;
+                for step in steps {
+                    if let GepIndex::Value(v) = step {
+                        if k == index {
+                            *v = value;
+                            return;
+                        }
+                        k += 1;
+                    }
+                }
+            }
+            InstKind::Call { callee, args } => {
+                let base = if let Callee::Indirect(v) = callee {
+                    if index == 0 {
+                        *v = value;
+                        return;
+                    }
+                    1
+                } else {
+                    0
+                };
+                if let Some(arg) = args.get_mut((index - base) as usize) {
+                    *arg = value;
+                }
+            }
+            InstKind::Alloca(_) | InstKind::Nop => {}
+            InstKind::Memcpy { dst, src, len } => match index {
+                0 => *dst = value,
+                1 => *src = value,
+                _ => {
+                    if let MemLen::Value(v) = len {
+                        *v = value;
+                    }
+                }
+            },
+        }
     }
 }
 
@@ -222,6 +338,10 @@ pub struct Function {
     pub linkage: Linkage,
     pub var_args: bool,
     pub span: Span,
+}
+
+impl Function {
+    pub const ENTRY: BlockId = BlockId(0);
 }
 
 pub struct Module {
@@ -440,5 +560,93 @@ impl Module {
 
     fn global_value(&mut self, gid: GlobalId, ty: IrTy) -> ValueId {
         self.push_value(ValueKind::Global(gid), ty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 逐槽改写成 `100 + k`，最后必须原样从 `operands()` 读回来。
+    fn round_trip(mut kind: InstKind, operands: &[usize]) {
+        let expect = |base: usize| -> Vec<ValueId> {
+            (0..operands.len()).map(|k| ValueId(base + k)).collect()
+        };
+        assert_eq!(kind.operands(), expect(0));
+        for k in 0..operands.len() {
+            kind.set_operand(k as u32, ValueId(100 + k));
+        }
+        assert_eq!(kind.operands(), expect(100));
+    }
+
+    #[test]
+    fn inst_operand_slots_round_trip() {
+        round_trip(
+            InstKind::Phi { incomings: vec![(ValueId(0), BlockId(0)), (ValueId(1), BlockId(1))] },
+            &[0, 1],
+        );
+        round_trip(InstKind::Binary { lhs: ValueId(0), rhs: ValueId(1), op: BinOp::Add }, &[0, 1]);
+        round_trip(InstKind::Cmp { lhs: ValueId(0), rhs: ValueId(1), op: CmpOp::Eq }, &[0, 1]);
+        round_trip(InstKind::Unary { op: UnOp::Neg, value: ValueId(0) }, &[0]);
+        round_trip(InstKind::Zext { val: ValueId(0) }, &[0]);
+        round_trip(InstKind::Load(ValueId(0)), &[0]);
+        round_trip(InstKind::Store { ptr: ValueId(0), value: ValueId(1) }, &[0, 1]);
+        round_trip(
+            InstKind::Gep {
+                pointee: TyId(0),
+                base: ValueId(0),
+                steps: vec![
+                    GepIndex::Const(7),
+                    GepIndex::Value(ValueId(1)),
+                    GepIndex::Const(8),
+                    GepIndex::Value(ValueId(2)),
+                ],
+            },
+            &[0, 1, 2],
+        );
+        round_trip(
+            InstKind::Call { callee: Callee::Direct(FuncId(0)), args: vec![ValueId(0), ValueId(1)] },
+            &[0, 1],
+        );
+        round_trip(
+            InstKind::Call {
+                callee: Callee::Indirect(ValueId(0)),
+                args: vec![ValueId(1), ValueId(2)],
+            },
+            &[0, 1, 2],
+        );
+        round_trip(InstKind::Alloca(TyId(0)), &[]);
+        round_trip(InstKind::Nop, &[]);
+        round_trip(
+            InstKind::Memcpy { dst: ValueId(0), src: ValueId(1), len: MemLen::Const(4) },
+            &[0, 1],
+        );
+        round_trip(
+            InstKind::Memcpy {
+                dst: ValueId(0),
+                src: ValueId(1),
+                len: MemLen::Value(ValueId(2)),
+            },
+            &[0, 1, 2],
+        );
+    }
+
+    #[test]
+    fn terminator_operand_slots_round_trip() {
+        for mut term in [
+            Terminator::Ret(Some(ValueId(0))),
+            Terminator::CondBr {
+                cond: ValueId(0),
+                then_branch: BlockId(0),
+                else_branch: BlockId(1),
+            },
+        ] {
+            assert_eq!(term.operands(), vec![ValueId(0)]);
+            term.set_operand(0, ValueId(9));
+            assert_eq!(term.operands(), vec![ValueId(9)]);
+        }
+        assert!(Terminator::Ret(None).operands().is_empty());
+        assert!(Terminator::Br(BlockId(0)).operands().is_empty());
+        assert!(Terminator::Unreachable.operands().is_empty());
     }
 }

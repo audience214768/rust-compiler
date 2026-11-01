@@ -418,6 +418,7 @@ impl<'a> FnPrinter<'a> {
                 let ty = ty_str(&self.m.tys, *ty);
                 writeln!(self.ir, "  {pfx}alloca {ty}, align {align}").unwrap();
             }
+            InstKind::Nop => {}
             InstKind::Memcpy { dst, src, len } => {
                 let dst = self.name(*dst);
                 let src = self.name(*src);

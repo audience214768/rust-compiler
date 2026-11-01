@@ -1283,6 +1283,9 @@ impl<'a> Sema<'a> {
 
     fn typed(&mut self, expr_id: ast::ExprId, ty: TyId) -> Result<TyId, SemError> {
         self.tables.exprs[expr_id.0].ty_id = Some(ty);
+        let is_never = matches!(self.tys.kinds[ty.0], TyKind::Never)
+            || matches!(self.tables.exprs[expr_id.0].coercion, Some(Coercion::Never));
+        self.tables.exprs[expr_id.0].diverges |= is_never;
         Ok(ty)
     }
 
@@ -1379,6 +1382,8 @@ impl<'a> Sema<'a> {
                         elem
                     }
                 };
+                let d = exprs.iter().any(|e| self.tables.exprs[e.0].diverges);
+                self.tables.exprs[expr_id.0].diverges |= d;
                 let ty_id = self.tys.intern(TyKind::Array { elem, len: exprs.len() as u32 });
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 ty_id
@@ -1404,6 +1409,8 @@ impl<'a> Sema<'a> {
                         span: self.ast.exprs[elem.0].span,
                     });
                 }
+                let d = self.tables.exprs[elem.0].diverges;
+                self.tables.exprs[expr_id.0].diverges |= d;
                 let ty_id = self.tys.intern(TyKind::Array { elem: elem_ty_id, len: array_len });
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 ty_id
@@ -1418,6 +1425,7 @@ impl<'a> Sema<'a> {
                 if !matches!(self.tys.kinds[t.0], TyKind::I32 | TyKind::Isize) {
                     return Err(bad);
                 }
+                self.tables.exprs[expr_id.0].diverges |= self.tables.exprs[inner.0].diverges;
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 t
             }
@@ -1431,6 +1439,7 @@ impl<'a> Sema<'a> {
                 if !is_int_or_bool(self.tys.kinds[t.0]) {
                     return Err(bad);
                 }
+                self.tables.exprs[expr_id.0].diverges |= self.tables.exprs[inner.0].diverges;
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 t
             }
@@ -1479,6 +1488,7 @@ impl<'a> Sema<'a> {
                     }
                     _ => {}
                 }
+                self.tables.exprs[expr_id.0].diverges |= self.tables.exprs[lhs.0].diverges || self.tables.exprs[rhs.0].diverges;
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 self.tys.interner[&TyKind::Unit]
             }
@@ -1534,6 +1544,11 @@ impl<'a> Sema<'a> {
                         self.tys.intern(TyKind::Bool)
                     }
                 };
+                let d = match op {
+                    BinOp::And | BinOp::Or => self.tables.exprs[lhs.0].diverges,
+                    _ => self.tables.exprs[lhs.0].diverges || self.tables.exprs[rhs.0].diverges,
+                };
+                self.tables.exprs[expr_id.0].diverges |= d;
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 ty_id
             }
@@ -1549,6 +1564,7 @@ impl<'a> Sema<'a> {
                         span: expr.span,
                     });
                 }
+                self.tables.exprs[expr_id.0].diverges |= self.tables.exprs[cur_expr_id.0].diverges;
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 expect_ty_id
             }
@@ -1610,6 +1626,15 @@ impl<'a> Sema<'a> {
                     });
                 }
                 let ret_tys = self.loops.pop().unwrap();
+                let d = if ret_tys.break_tys.is_empty() {
+                    true
+                } else {
+                    ret_tys.break_tys.iter().all(|(operand, _)| match operand {
+                        Some(e) => self.tables.exprs[e.0].diverges,
+                        None => false,
+                    })
+                };
+                self.tables.exprs[expr_id.0].diverges |= d;
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 if ret_tys.break_tys.len() > 0 {
                     if expected.is_some() {
@@ -1636,11 +1661,13 @@ impl<'a> Sema<'a> {
             ExprKind::While { cond, body } => {
                 let outer = std::mem::take(&mut self.loops);
                 self.check_cond(*cond)?;
+                let cond_d = self.tables.exprs[cond.0].diverges;
                 self.loops = outer;
                 self.loops.push(LoopInfo::new(Some(self.tys.intern(TyKind::Unit))));
                 self.check_block(*body, Some(self.tys.interner[&TyKind::Unit]))?;
                 self.loops.pop();
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
+                self.tables.exprs[expr_id.0].diverges |= cond_d;
                 self.tys.intern(TyKind::Unit)
             }
             ExprKind::Call { callee, args } => {
@@ -1666,11 +1693,15 @@ impl<'a> Sema<'a> {
                     };
                     self.check_expr(*arg, Some(expected))?;
                 }
+                let d = self.tables.exprs[callee.0].diverges
+                    || args.iter().any(|a| self.tables.exprs[a.0].diverges);
+                self.tables.exprs[expr_id.0].diverges |= d;
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 sig.ret
             }
             ExprKind::Deref(inner) => {
                 let ty_id = self.check_expr(*inner, None)?;
+                self.tables.exprs[expr_id.0].diverges |= self.tables.exprs[inner.0].diverges;
                 match self.tys.kinds[ty_id.0] {
                     TyKind::Ref { inner: inner_ty, .. } | TyKind::Boxed(inner_ty) => {
                         let state = TyArena::step(base_place(self.tables.exprs[inner.0].cat), self.tys.kinds[ty_id.0]);
@@ -1685,6 +1716,7 @@ impl<'a> Sema<'a> {
             }
             ExprKind::Ref { inner, mutable } => {
                 let ty_id = self.check_expr(*inner, None)?;
+                self.tables.exprs[expr_id.0].diverges |= self.tables.exprs[inner.0].diverges;
                 if *mutable && matches!(self.tables.exprs[inner.0].cat, Some(Category::Place(m)) if m != PlaceMut::Mutable) {
                     return Err(SemError { 
                         kind: SemErrorKind::NotMutablePlace, 
@@ -1696,18 +1728,26 @@ impl<'a> Sema<'a> {
             }
             ExprKind::Paren(inner) => {
                 let ty_id = self.check_expr(*inner, expected)?;
+                self.tables.exprs[expr_id.0].diverges |= self.tables.exprs[inner.0].diverges;
                 self.tables.exprs[expr_id.0].cat = self.tables.exprs[inner.0].cat;
                 self.tables.exprs[expr_id.0].res = self.tables.exprs[inner.0].res;
                 ty_id
             }
             ExprKind::If { cond, then_branch, else_branch } => {
                 self.check_cond(*cond)?;
+                let cond_d = self.tables.exprs[cond.0].diverges;
                 let then_ty = self.check_expr(*then_branch, expected)?;
+                let then_d = self.tables.exprs[then_branch.0].diverges;
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 match else_branch {
-                    None => self.tys.intern(TyKind::Unit),
+                    None => {
+                        self.tables.exprs[expr_id.0].diverges |= cond_d;
+                        self.tys.intern(TyKind::Unit)
+                    }
                     Some(else_expr) => {
                         let else_ty = self.check_expr(*else_expr, expected)?;
+                        let else_d = self.tables.exprs[else_expr.0].diverges;
+                        self.tables.exprs[expr_id.0].diverges |= cond_d || (then_d && else_d);
                         let Some((ty, adjust)) = self.tys.lub(&[then_ty, else_ty]) else {
                             return Err(SemError {
                                 kind: SemErrorKind::TypeMismatch,
@@ -1740,6 +1780,7 @@ impl<'a> Sema<'a> {
                         span: expr.span,
                     }),
                 };
+                self.tables.exprs[expr_id.0].diverges |= self.tables.exprs[recv.0].diverges || self.tables.exprs[index.0].diverges;
                 self.tables.exprs[expr_id.0].cat = Some(Category::Place(state));
                 elem_ty_id
             }
@@ -1884,6 +1925,9 @@ impl<'a> Sema<'a> {
                 for (i, arg) in args.iter().enumerate() {
                     self.check_expr(*arg, Some(sig.params[i].ty))?;
                 }
+                let d = self.tables.exprs[recv.0].diverges
+                    || args.iter().any(|a| self.tables.exprs[a.0].diverges);
+                self.tables.exprs[expr_id.0].diverges |= d;
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 sig.ret
             }
@@ -1916,11 +1960,14 @@ impl<'a> Sema<'a> {
                         span: expr.span,
                     });
                 }
+                let d = fields.iter().any(|f| self.tables.exprs[f.value.0].diverges);
+                self.tables.exprs[expr_id.0].diverges |= d;
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 ty_id
             }
             ExprKind::Field { recv, name } => {
                 let recv_ty_id = self.check_expr(*recv, None)?;
+                self.tables.exprs[expr_id.0].diverges |= self.tables.exprs[recv.0].diverges;
                 let (recv_ty, state) = self.tys.derefs(base_place(self.tables.exprs[recv.0].cat), recv_ty_id);
                 let struct_id = match self.tys.kinds[recv_ty.0] {
                     TyKind::Struct(struct_id) => {
@@ -1950,18 +1997,18 @@ impl<'a> Sema<'a> {
         })
     }
 
-    fn check_stmt(&mut self, stmt_id: StmtId) -> Result<TyId, SemError> {
+    fn check_stmt(&mut self, stmt_id: StmtId) -> Result<(TyId, bool), SemError> {
         match self.ast.stmts[stmt_id.0].kind {
             StmtKind::Empty => {
-                Ok(self.tys.intern(TyKind::Unit))
+                Ok((self.tys.intern(TyKind::Unit), false))
             }
             StmtKind::Expr { expr, semi} => {
                 let ty_id = self.check_expr(expr, None)?;
-                // 带分号的语句丢掉表达式的值，但丢掉的是「值」不是「走不走得完」：`!` 要留着
+                let diverges = self.tables.exprs[expr.0].diverges;
                 if semi && ty_id != self.tys.intern(TyKind::Never) {
-                    Ok(self.tys.intern(TyKind::Unit))
+                    Ok((self.tys.intern(TyKind::Unit), diverges))
                 } else {
-                    Ok(ty_id)
+                    Ok((ty_id, diverges))
                 }
             }
             StmtKind::Let { binding, ty, init, .. } => {
@@ -1975,7 +2022,7 @@ impl<'a> Sema<'a> {
                     self.text(binding.span),
                     ValueSym::Local(BindingId::Let(stmt_id))
                 );
-                Ok(self.tys.intern(TyKind::Unit))
+                Ok((self.tys.intern(TyKind::Unit), self.tables.exprs[init.0].diverges))
             }
         }
     }
@@ -1995,15 +2042,14 @@ impl<'a> Sema<'a> {
             return self.typed(block, unit);
         }
         self.push_scope();
-        let mut exit_early = false;
+        let unit = self.tys.intern(TyKind::Unit);
+        let never = self.tys.intern(TyKind::Never);
+        let mut diverges = false;
         for i in 0..stmts.len() - 1 {
             let stmt_id = stmts[i];
-            let ty_id = self.check_stmt(stmt_id)?;
-            let never = self.tys.intern(TyKind::Never);
-            if ty_id == never {
-                exit_early = true;
-            } else if self.tys.coerce(ty_id, self.tys.interner[&TyKind::Unit]).is_none() {
-                // 非尾语句丢掉的值必须是 `()`：没带分号又定了型，就该并进下一条语句里去
+            let (ty_id, d) = self.check_stmt(stmt_id)?;
+            diverges |= d;
+            if !d && self.tys.coerce(ty_id, unit).is_none() {
                 return Err(SemError {
                     kind: SemErrorKind::TypeMismatch,
                     span: self.ast.stmts[stmt_id.0].span,
@@ -2012,13 +2058,20 @@ impl<'a> Sema<'a> {
         }
         let last = *stmts.last().unwrap();
         let ty_id = match self.ast.stmts[last.0].kind {
-            StmtKind::Expr { expr, semi: false } => self.check_expr(expr, expected),
-            _ => self.check_stmt(last),
-        }?;
+            StmtKind::Expr { expr, semi: false } => {
+                let ty_id = self.check_expr(expr, expected)?;
+                diverges |= self.tables.exprs[expr.0].diverges;
+                ty_id
+            }
+            _ => {
+                let (ty_id, d) = self.check_stmt(last)?;
+                diverges |= d;
+                ty_id
+            }
+        };
         self.pop_scope();
-        let never = self.tys.intern(TyKind::Never);
-        let ty_id = if exit_early || ty_id == never { never } else { ty_id };
-        // 块自身也是一个表达式：loop/while 体会绕过 `check_expr` 直接进来，lowering 要它的类型。
+        let ty_id = if diverges { never } else { ty_id };
+        self.tables.exprs[block.0].diverges |= diverges;
         self.typed(block, ty_id)
     }
 
@@ -2235,6 +2288,11 @@ mod tests {
         (ast, checked)
     }
 
+    fn rejects(src: &[u8]) {
+        let ast = crate::frontend::parser::parse_crate(src).expect("前端应当接受");
+        assert!(check(&ast, src).is_err(), "语义应当拒绝");
+    }
+
     /// 根项（`main`）里第 `n` 条 `let` 的初值表达式
     fn let_init(ast: &Ast, n: usize) -> ast::ExprId {
         let ItemKind::Fn { body, .. } = ast.items[ast.root[0].0].kind else {
@@ -2415,5 +2473,242 @@ mod tests {
         assert!(!tys.capable(vec_node, Derive::Copy));
         assert!(tys.capable(sh_node, Derive::PartialEq) && tys.capable(mut_node, Derive::PartialEq));
         assert!(!tys.capable(node_ty, Derive::Eq) && !tys.capable(node_ty, Derive::Copy));
+    }
+
+    /// 发散位与静态类型正交：实参被 coerce 成 `i32`，位仍留在实参和调用上
+    #[test]
+    fn diverging_argument_keeps_the_callee_type_and_sets_the_bit() {
+        let (ast, checked) = check_src(
+            b"fn f() -> i32 { let x = g(return 1); 0 } fn g(x: i32) -> i32 { x } fn main() {}",
+        );
+        let call = let_init(&ast, 0);
+        let ExprKind::Call { args, .. } = &ast.exprs[call.0].kind else {
+            panic!("初值不是调用");
+        };
+        assert!(checked.tables.exprs[args[0].0].diverges);
+        assert_eq!(checked.tables.exprs[args[0].0].coercion, Some(Coercion::Never));
+        assert!(checked.tables.exprs[call.0].diverges);
+        let ty = checked.tables.exprs[call.0].ty_id.unwrap();
+        assert!(matches!(checked.tys.kinds[ty.0], TyKind::I32));
+    }
+
+    /// `&&`/`||` 只看左支：右支可能根本不求值
+    #[test]
+    fn short_circuit_inherits_only_the_left_operand() {
+        let (ast, checked) = check_src(
+            b"fn f(c: bool) -> bool { let z = c && h(return true); true } \
+              fn h(x: bool) -> bool { x } fn main() {}",
+        );
+        let bin = let_init(&ast, 0);
+        let ExprKind::Binary { rhs, .. } = &ast.exprs[bin.0].kind else {
+            panic!("初值不是二元运算");
+        };
+        assert!(checked.tables.exprs[rhs.0].diverges);
+        assert!(!checked.tables.exprs[bin.0].diverges);
+    }
+
+    /// 其余二元运算两支都求值，任一支发散就算发散
+    #[test]
+    fn eager_binary_inherits_both_operands() {
+        let (ast, checked) = check_src(
+            b"fn f(a: i32) -> i32 { let y = a + g(return 1); 0 } fn g(x: i32) -> i32 { x } fn main() {}",
+        );
+        assert!(checked.tables.exprs[let_init(&ast, 0).0].diverges);
+    }
+
+    /// 赋值表达式自身是 `()`，右值发散只置位不改型
+    #[test]
+    fn assignment_diverges_without_changing_its_unit_type() {
+        let (ast, checked) = check_src(
+            b"fn f() -> i32 { let mut x = 0; let y = (x = return 1); 0 } fn main() {}",
+        );
+        let ExprKind::Paren(assign) = ast.exprs[let_init(&ast, 1).0].kind else {
+            panic!("初值不是括号");
+        };
+        assert!(checked.tables.exprs[assign.0].diverges);
+        let ty = checked.tables.exprs[assign.0].ty_id.unwrap();
+        assert!(matches!(checked.tys.kinds[ty.0], TyKind::Unit));
+    }
+
+    /// 一元 / 转换 / 括号 / 结构体字面量 / 字段 / 下标：把子节点的位传上来
+    #[test]
+    fn composite_expressions_pass_the_bit_up() {
+        let (ast, checked) = check_src(
+            b"fn f() -> i32 { let y = -g(return 1); 0 } fn g(x: i32) -> i32 { x } fn main() {}",
+        );
+        assert!(checked.tables.exprs[let_init(&ast, 0).0].diverges);
+
+        let (ast, checked) = check_src(
+            b"fn f() -> u32 { let y = g(return 1) as u32; 0 } fn g(x: i32) -> i32 { x } fn main() {}",
+        );
+        assert!(checked.tables.exprs[let_init(&ast, 0).0].diverges);
+
+        let (ast, checked) = check_src(b"fn f() -> i32 { let y = (return 1); 0 } fn main() {}");
+        assert!(checked.tables.exprs[let_init(&ast, 0).0].diverges);
+
+        let (ast, checked) = check_src(
+            b"fn f() -> i32 { let y = (S { f: return 1 }).f; 0 } struct S { f: i32 } fn main() {}",
+        );
+        assert!(checked.tables.exprs[let_init(&ast, 0).0].diverges);
+
+        let (ast, checked) = check_src(
+            b"fn f() -> i32 { let a = [1, 2]; let y = a[return 0]; 0 } fn main() {}",
+        );
+        assert!(checked.tables.exprs[let_init(&ast, 1).0].diverges);
+    }
+
+    /// repeat 数组的元素发散 ⇒ 数组位为 true
+    #[test]
+    fn array_repeat_inherits_the_element() {
+        let (ast, checked) = check_src(b"fn f() { let y = [return; 1]; } fn main() {}");
+        assert!(checked.tables.exprs[let_init(&ast, 0).0].diverges);
+    }
+
+    /// `let` 初值 / 带分号赋值 / 调用实参发散时，语句和块都保留这个位
+    #[test]
+    fn statement_level_divergence_reaches_the_block() {
+        let (ast, checked) = check_src(b"fn f() -> i32 { let x = return 1; } fn main() {}");
+        let ItemKind::Fn { body, .. } = ast.items[ast.root[0].0].kind else {
+            panic!("根项不是函数");
+        };
+        assert!(checked.tables.exprs[body.0].diverges);
+        assert!(checked.tables.exprs[let_init(&ast, 0).0].diverges);
+
+        let (ast, checked) =
+            check_src(b"fn f() -> i32 { let mut x = 0; x = return 1; } fn main() {}");
+        let ItemKind::Fn { body, .. } = ast.items[ast.root[0].0].kind else {
+            panic!("根项不是函数");
+        };
+        let ExprKind::Block { stmts } = &ast.exprs[body.0].kind else {
+            panic!("函数体不是块");
+        };
+        let StmtKind::Expr { expr, .. } = ast.stmts[stmts[1].0].kind else {
+            panic!("第二条语句不是表达式语句");
+        };
+        assert!(checked.tables.exprs[expr.0].diverges);
+        assert!(checked.tables.exprs[body.0].diverges);
+
+        let (ast, checked) = check_src(
+            b"fn f() -> i32 { g(return 1); } fn g(x: i32) -> i32 { x } fn main() {}",
+        );
+        let ItemKind::Fn { body, .. } = ast.items[ast.root[0].0].kind else {
+            panic!("根项不是函数");
+        };
+        let ExprKind::Block { stmts } = &ast.exprs[body.0].kind else {
+            panic!("函数体不是块");
+        };
+        let StmtKind::Expr { expr, .. } = ast.stmts[stmts[0].0].kind else {
+            panic!("第一条语句不是表达式语句");
+        };
+        assert!(checked.tables.exprs[expr.0].diverges);
+        let ty = checked.tables.exprs[expr.0].ty_id.unwrap();
+        assert!(matches!(checked.tys.kinds[ty.0], TyKind::I32));
+        assert!(checked.tables.exprs[body.0].diverges);
+    }
+
+    /// 块的所有路径都早退时，块类型取 `!`，不取尾表达式的类型
+    #[test]
+    fn block_type_prefers_divergence_over_the_tail_type() {
+        check_src(b"fn f() -> i32 { let y = { 2 }; y + 1 } fn main() {}");
+        rejects(b"fn f() -> i32 { let y = { return 1; 2 }; y + 1 } fn main() {}");
+        rejects(b"fn f() -> i32 { let y = { return 1; }; y + 1 } fn main() {}");
+    }
+
+    /// `if` 的位：无 else 只看条件；有 else 要求两个分支都发散
+    #[test]
+    fn if_divergence_needs_every_branch() {
+        let (ast, checked) =
+            check_src(b"fn f(c: bool) -> i32 { if c { return 1 } else { return 2 } } fn main() {}");
+        let ItemKind::Fn { body, .. } = ast.items[ast.root[0].0].kind else {
+            panic!("根项不是函数");
+        };
+        assert!(checked.tables.exprs[tail_of(&ast, body).0].diverges);
+
+        let (ast, checked) =
+            check_src(b"fn f(c: bool) -> i32 { if c { return 1 } else { 2 } } fn main() {}");
+        let ItemKind::Fn { body, .. } = ast.items[ast.root[0].0].kind else {
+            panic!("根项不是函数");
+        };
+        assert!(!checked.tables.exprs[tail_of(&ast, body).0].diverges);
+
+        let (ast, checked) = check_src(
+            b"fn f(c: bool) -> i32 { if c { g(return 1) } else { g(return 1) } } \
+              fn g(x: i32) -> i32 { x } fn main() {}",
+        );
+        let ItemKind::Fn { body, .. } = ast.items[ast.root[0].0].kind else {
+            panic!("根项不是函数");
+        };
+        let if_expr = tail_of(&ast, body);
+        assert!(checked.tables.exprs[if_expr.0].diverges);
+        let ty = checked.tables.exprs[if_expr.0].ty_id.unwrap();
+        assert!(matches!(checked.tys.kinds[ty.0], TyKind::I32));
+    }
+
+    /// `while` 恒为 `()`，位只看条件；条件发散不把 while 变成 `!`
+    #[test]
+    fn while_keeps_its_unit_type_and_takes_the_condition_bit() {
+        rejects(b"fn f() -> i32 { while true {} } fn main() {}");
+
+        let (ast, checked) = check_src(b"fn f() -> i32 { while return 1 {} 0 } fn main() {}");
+        let ItemKind::Fn { body, .. } = ast.items[ast.root[0].0].kind else {
+            panic!("根项不是函数");
+        };
+        let ExprKind::Block { stmts } = &ast.exprs[body.0].kind else {
+            panic!("函数体不是块");
+        };
+        let StmtKind::Expr { expr, .. } = ast.stmts[stmts[0].0].kind else {
+            panic!("第一条语句不是表达式语句");
+        };
+        assert!(checked.tables.exprs[expr.0].diverges);
+        let ty = checked.tables.exprs[expr.0].ty_id.unwrap();
+        assert!(matches!(checked.tys.kinds[ty.0], TyKind::Unit));
+    }
+
+    /// 非末尾 block-like 语句：类型兼容 `()` 或它自己发散；块累积的位不能拿来放行
+    #[test]
+    fn non_final_block_statement_is_unit_or_diverging() {
+        rejects(b"fn f(c: bool) { if c { 1 } else { 2 } println_i32(3); } fn main() {}");
+        check_src(b"fn f(c: bool) { if c { 1 } else { 2 }; } fn main() {}");
+        check_src(
+            b"fn g(x: i32) -> i32 { x } \
+              fn f(c: bool) -> i32 { if c { g(return 1) } else { g(return 1) } \
+              println_i32(3); 0 } fn main() {}",
+        );
+        rejects(b"fn f() { return; { 1 } println_i32(3); } fn main() {}");
+    }
+
+    /// `loop` 的位读 break 的操作数：裸 break 是正常出口；带值 break 看值的位
+    #[test]
+    fn loop_bit_reads_break_operands_not_the_break_expression() {
+        let (ast, checked) = check_src(b"fn f() -> i32 { loop { break return 1; } } fn main() {}");
+        let ItemKind::Fn { body, .. } = ast.items[ast.root[0].0].kind else {
+            panic!("根项不是函数");
+        };
+        let loop_expr = tail_of(&ast, body);
+        assert!(checked.tables.exprs[loop_expr.0].diverges);
+        let ty = checked.tables.exprs[loop_expr.0].ty_id.unwrap();
+        assert!(matches!(checked.tys.kinds[ty.0], TyKind::I32));
+
+        let (ast, checked) = check_src(
+            b"fn f() -> i32 { let y = loop { break g(return 1); }; y + 1 } \
+              fn g(x: i32) -> i32 { x } fn main() {}",
+        );
+        let loop_expr = let_init(&ast, 0);
+        assert!(checked.tables.exprs[loop_expr.0].diverges);
+        let ty = checked.tables.exprs[loop_expr.0].ty_id.unwrap();
+        assert!(matches!(checked.tys.kinds[ty.0], TyKind::I32));
+
+        let (ast, checked) = check_src(b"fn f() { loop { break; } } fn main() {}");
+        let ItemKind::Fn { body, .. } = ast.items[ast.root[0].0].kind else {
+            panic!("根项不是函数");
+        };
+        assert!(!checked.tables.exprs[tail_of(&ast, body).0].diverges);
+    }
+
+    /// 位不抑制普通类型检查：运算符操作数和不可达尾仍按静态类型判
+    #[test]
+    fn divergence_does_not_suppress_type_errors() {
+        rejects(b"fn f() -> i32 { 1 + return 2 } fn main() {}");
+        rejects(b"fn f() -> i32 { return 7; true } fn main() {}");
     }
 }

@@ -27,8 +27,6 @@ struct LowerCtx<'a> {
     loops: Vec<LoopCtx>,
 }
 
-/// 一个正在降的循环：`cont` 是 continue 的目标，`exit` 是 break 的目标，
-/// `result` 是带值 loop 的汇合槽（while 恒 `None`）。
 struct LoopCtx {
     cont: BlockId,
     exit: BlockId,
@@ -51,7 +49,6 @@ impl<'a> LowerCtx<'a> {
             loops: Vec::new(),
         }
     }
-    /// 当前落笔点。上一个块封口后现开一个不可达块，装 `return` 之后剩下的死代码。
     fn cur(&mut self, span: Span) -> BlockId {
         match self.cur_block {
             Some(block) => block,
@@ -124,9 +121,9 @@ impl<'a> LowerCtx<'a> {
             }
         }
     }
-    fn lower_operand(&mut self, expr: ExprId, to_target: bool) -> (ValueId, TyId) {
+    fn lower_operand(&mut self, expr: ExprId, to_target: bool) -> Option<(ValueId, TyId)> {
         let mut ty = self.tables.exprs[expr.0].ty_id.unwrap();
-        let mut value_id = self.lower_value(expr).unwrap();
+        let mut value_id = self.lower_value(expr)?;
         while let TyKind::Ref { inner, .. } = self.module.tys.kind_of(ty) {
             value_id = self.emit_load(value_id, inner, self.ast.exprs[expr.0].span);
             ty = inner;
@@ -134,7 +131,7 @@ impl<'a> LowerCtx<'a> {
                 break;
             }
         }
-        (value_id, ty)
+        Some((value_id, ty))
     }
 
     fn bin_op(&self, op: &ast::BinOp, result_ty: TyId) -> super::BinOp {
@@ -245,6 +242,10 @@ impl<'a> LowerCtx<'a> {
         }
     }
     fn lower_place(&mut self, expr_id: ExprId) -> ValueId {
+        if self.tables.exprs[expr_id.0].diverges {
+            self.lower_place_effects(expr_id);
+            return self.module.const_null(IrTy::Ptr(self.ty_of(expr_id)));
+        }
         if !self.is_place(expr_id) {
             let ty_id = self.ty_of(expr_id);
             let slot = self.emit_alloca(ty_id, self.ast.exprs[expr_id.0].span);
@@ -328,9 +329,31 @@ impl<'a> LowerCtx<'a> {
             _ => unreachable!("`cat == Place` 只可能来自 Path / Deref / Field / Index / Paren"),
         }
     }
+    fn lower_place_effects(&mut self, expr_id: ExprId) {
+        match &self.ast.exprs[expr_id.0].kind {
+            ExprKind::Path(_) => {}
+            ExprKind::Paren(inner) => self.lower_place_effects(*inner),
+            ExprKind::Deref(inner) => {
+                self.lower_value(*inner);
+            }
+            ExprKind::Field { recv, .. } => {
+                self.lower_value(*recv);
+            }
+            ExprKind::Index { recv, index } => {
+                self.lower_value(*recv);
+                self.lower_value(*index);
+            }
+            _ => {
+                self.lower_value(expr_id);
+            }
+        }
+    }
     fn lower_value(&mut self, expr_id: ExprId) -> Option<ValueId> {
         let info = self.tables.exprs[expr_id.0];
         let value = self.lower_value_inner(expr_id)?;
+        if info.diverges {
+            return None;
+        }
         match info.coercion {
             Some(Coercion::RefToInner { from }) => {
                 let to = info.ty_id.unwrap();
@@ -358,9 +381,21 @@ impl<'a> LowerCtx<'a> {
         value
     }
 
-    fn lower_equality(&mut self, op: &ast::BinOp, lhs: ExprId, rhs: ExprId, span: Span) -> ValueId {
-        let (lhs_value, lhs_ty) = self.lower_operand(lhs, true);
-        let (rhs_value, _) = self.lower_operand(rhs, true);
+    fn lower_equality(&mut self, op: &ast::BinOp, lhs: ExprId, rhs: ExprId, span: Span) -> Option<ValueId> {
+        // 零尺寸操作数没有可比较的位，但子表达式的副作用仍要发
+        if self.module.tys.size_of(self.ty_of(lhs)) == 0
+            || self.module.tys.size_of(self.ty_of(rhs)) == 0
+        {
+            self.lower_value(lhs);
+            self.lower_value(rhs);
+            let value = self.module.const_int(
+                if matches!(op, ast::BinOp::Eq) { 1 } else { 0 },
+                IrTy::I1,
+            );
+            return Some(value);
+        }
+        let (lhs_value, lhs_ty) = self.lower_operand(lhs, true)?;
+        let (rhs_value, _) = self.lower_operand(rhs, true)?;
         let same = match self.module.tys.kind_of(lhs_ty) {
             TyKind::Boxed(inner) => {
                 let func = self.helpers.ensure(self.module, HelperKind::Eq, inner, span);
@@ -390,16 +425,16 @@ impl<'a> LowerCtx<'a> {
                 span,
             ),
         };
-        if matches!(op, ast::BinOp::Ne) {
+        Some(if matches!(op, ast::BinOp::Ne) {
             self.emit_value(InstKind::Unary { op: UnOp::Not, value: same }, IrTy::I1, span)
         } else {
             same
-        }
+        })
     }
 
-    fn lower_boolean_op(&mut self, op: &ast::BinOp, lhs: ExprId, rhs: ExprId, target_ty: TyId, span: Span) -> ValueId {
+    fn lower_boolean_op(&mut self, op: &ast::BinOp, lhs: ExprId, rhs: ExprId, target_ty: TyId, span: Span) -> Option<ValueId> {
         let slot = self.emit_alloca(target_ty, span);
-        let (l, _) = self.lower_operand(lhs, false);
+        let (l, _) = self.lower_operand(lhs, false)?;
         let rhs_block = self.module.begin_block(
             self.cur_func.unwrap(), 
             span
@@ -426,17 +461,18 @@ impl<'a> LowerCtx<'a> {
             else_branch: else_block 
         });
         self.goto(rhs_block);
-        let (r, _) = self.lower_operand(rhs, false);
-        self.emit_void(
-            InstKind::Store { 
-                ptr: slot, 
-                value: r
-            }, 
-            span
-        );
+        if let Some((r, _)) = self.lower_operand(rhs, false) {
+            self.emit_void(
+                InstKind::Store {
+                    ptr: slot,
+                    value: r
+                },
+                span
+            );
+        }
         self.close(Terminator::Br(join_block));
         self.goto(join_block);
-        self.emit_load(slot, target_ty, span)
+        Some(self.emit_load(slot, target_ty, span))
     }
 
     fn lower_value_inner(&mut self, expr_id: ExprId) -> Option<ValueId> {
@@ -449,6 +485,9 @@ impl<'a> LowerCtx<'a> {
         }
         if self.is_place(expr_id) {
             if self.module.tys.size_of(ty_id) == 0 {
+                if self.tables.exprs[expr_id.0].diverges {
+                    self.lower_place_effects(expr_id);
+                }
                 return None;
             }
             let addr = self.lower_place(expr_id);
@@ -495,7 +534,7 @@ impl<'a> LowerCtx<'a> {
             }
             ExprKind::Paren(expr_id) => self.lower_value(*expr_id),
             ExprKind::Neg(inner) | ExprKind::Not(inner) => {
-                let mut value_id = self.lower_value(*inner).unwrap();
+                let mut value_id = self.lower_value(*inner)?;
                 if let TyKind::Ref { inner: target, .. } = self.module.tys.kind_of(self.tables.exprs[inner.0].ty_id.unwrap()) {
                     value_id = self.emit_load(value_id, target, self.ast.exprs[inner.0].span);
                 }
@@ -513,18 +552,18 @@ impl<'a> LowerCtx<'a> {
             ExprKind::Binary { op, lhs, rhs } => {
                 let span = self.ast.exprs[expr_id.0].span;
                 if matches!(op, ast::BinOp::Eq | ast::BinOp::Ne) {
-                    return Some(self.lower_equality(op, *lhs, *rhs, span));
+                    return self.lower_equality(op, *lhs, *rhs, span);
                 }
                 if matches!(op, ast::BinOp::And | ast::BinOp::Or) {
-                    return Some(self.lower_boolean_op(op, *lhs, *rhs, self.tables.exprs[expr_id.0].ty_id.unwrap(), span));
+                    return self.lower_boolean_op(op, *lhs, *rhs, self.tables.exprs[expr_id.0].ty_id.unwrap(), span);
                 }
                 let result_ty_id = self.tables.exprs[expr_id.0].ty_id.unwrap();
                 let is_cmp = matches!(
                     op,
                     ast::BinOp::Lt | ast::BinOp::Le | ast::BinOp::Gt | ast::BinOp::Ge
                 );
-                let (lhs_value_id, lhs_ty) = self.lower_operand(*lhs, is_cmp);
-                let (mut rhs_value_id, _) = self.lower_operand(*rhs, is_cmp);
+                let (lhs_value_id, lhs_ty) = self.lower_operand(*lhs, is_cmp)?;
+                let (mut rhs_value_id, _) = self.lower_operand(*rhs, is_cmp)?;
                 if matches!(op, ast::BinOp::Shl | ast::BinOp::Shr) {
                     let value_31 = self.module.const_int(31, IrTy::I32);
                     rhs_value_id = self.emit_value(
@@ -557,7 +596,7 @@ impl<'a> LowerCtx<'a> {
                 ))
             }
             ExprKind::Cast { expr_id: inner, .. } => {
-                let mut value_id = self.lower_value(*inner).unwrap();
+                let mut value_id = self.lower_value(*inner)?;
                 let ty_id = self.tables.exprs[inner.0].ty_id.unwrap();
                 if TyKind::Bool == self.module.tys.kind_of(ty_id) && self.module.tys.kind_of(self.tables.exprs[expr_id.0].ty_id.unwrap()) != TyKind::Bool {
                     value_id = self.emit_value(
@@ -573,10 +612,13 @@ impl<'a> LowerCtx<'a> {
                 let lhs_ty = self.ty_of(*lhs);
                 let span = self.ast.exprs[expr_id.0].span;
                 let src = match op {
-                    AssignOp::Assign => self.lower_value(*rhs).expect("右值应该有值"),
-                    _ => self.lower_operand(*rhs, true).0,
+                    AssignOp::Assign => self.lower_value(*rhs)?,
+                    _ => self.lower_operand(*rhs, true)?.0,
                 };
                 let dst = self.lower_place(*lhs);
+                if self.tables.exprs[lhs.0].diverges {
+                    return None;
+                }
                 match op {
                     AssignOp::Assign => self.copy_value(src, dst, lhs_ty, span),
                     _ => {
@@ -835,7 +877,9 @@ impl<'a> LowerCtx<'a> {
                 let TyKind::Array { elem: elem_ty, len } = self.module.tys.kind_of(ty_id) else {
                     unreachable!();
                 };
-                let value_id = self.lower_value(*elem).expect("初值");
+                let Some(value_id) = self.lower_value(*elem) else {
+                    return;
+                };
                 for i in 0..len {
                     let dst = self.emit_value(
                         InstKind::Gep {
@@ -865,7 +909,7 @@ impl<'a> LowerCtx<'a> {
             _ => unreachable!("lower_call 只接 Call"),
         };
         let sym = self.tables.exprs[callee.0].res.expect("sema 已解析被调者");
-        let args = self.lower_args(&args);
+        let args = self.lower_args(&args)?;
         let span = self.ast.exprs[expr_id.0].span;
         match sym {
             ValueSym::Fn(item_id) => self.lower_fn_call(item_id, args, dst, span),
@@ -873,11 +917,15 @@ impl<'a> LowerCtx<'a> {
             _ => unreachable!("被调者只可能是函数或内建"),
         }
     }
-    fn lower_recv(&mut self, recv: ExprId, base: TyId) -> ValueId {
+    fn lower_recv(&mut self, recv: ExprId, base: TyId) -> Option<ValueId> {
+        if self.tables.exprs[recv.0].diverges {
+            self.lower_value(recv);
+            return None;
+        }
         if self.tables.exprs[recv.0].ty_id.unwrap() == base {
-            self.lower_place(recv)
+            Some(self.lower_place(recv))
         } else {
-            let mut value_id = self.lower_value(recv).unwrap();
+            let mut value_id = self.lower_value(recv)?;
             let IrTy::Ptr(mut ty_id) = self.module.values[value_id.0].ty else {
                 unreachable!("接收者一定以地址表示")
             };
@@ -892,18 +940,18 @@ impl<'a> LowerCtx<'a> {
                     _ => { unreachable!("应该可以解引用到需要的base") }
                 };
             }
-            value_id
+            Some(value_id)
         }
     }
-    fn lower_args(&mut self, args: &[ExprId]) -> Vec<ValueId> {
+    fn lower_args(&mut self, args: &[ExprId]) -> Option<Vec<ValueId>> {
         let mut values = Vec::with_capacity(args.len());
         for &arg in args {
             if self.module.tys.size_of(self.ty_of(arg)) == 0 {
                 continue;
             }
-            values.push(self.lower_value(arg).expect("非零尺寸实参有值"));
+            values.push(self.lower_value(arg)?);
         }
-        values
+        Some(values)
     }
     fn lower_fn_call(
         &mut self,
@@ -955,8 +1003,8 @@ impl<'a> LowerCtx<'a> {
             TyKind::Ref { inner, .. } => inner,
             _ => recv_ty,
         };
-        let mut values = vec![self.lower_recv(recv, base)];
-        values.extend(self.lower_args(&args));
+        let mut values = vec![self.lower_recv(recv, base)?];
+        values.extend(self.lower_args(&args)?);
         let span = self.ast.exprs[expr_id.0].span;
         match sym {
             ValueSym::Fn(item_id) => self.lower_fn_call(item_id, values, dst, span),
@@ -1431,6 +1479,71 @@ mod tests {
             .insts
             .iter()
             .any(|i| matches!(&module.insts[i.0].kind, InstKind::Call { .. }))));
+    }
+
+    /// 实参发散：整条调用跳过，不留 `call`。
+    #[test]
+    fn diverging_argument_skips_the_call() {
+        let module = lower("fn g(x: i32) -> i32 { x } fn f() -> i32 { g(return 1); 0 } fn main() {}");
+        let f = func(&module, "@__rx.f");
+        assert!(f.blocks.iter().all(|b| module.blocks[b.0]
+            .insts
+            .iter()
+            .all(|i| !matches!(module.insts[i.0].kind, InstKind::Call { .. }))));
+    }
+
+    /// 右值发散：`let` 的那次 `store` 照发，赋值那次不写。
+    #[test]
+    fn diverging_assignment_skips_the_store() {
+        let module = lower("fn f() -> i32 { let mut x = 0; x = return 1; } fn main() {}");
+        let f = func(&module, "@__rx.f");
+        let stores = f
+            .blocks
+            .iter()
+            .flat_map(|b| &module.blocks[b.0].insts)
+            .filter(|i| matches!(module.insts[i.0].kind, InstKind::Store { .. }))
+            .count();
+        assert_eq!(stores, 1);
+    }
+
+    /// 发散接收者的字段访问：基座换成占位地址，不碰 `lower_base` 的 `expect`。
+    #[test]
+    fn diverging_field_base_uses_a_placeholder() {
+        let module = lower(
+            "struct S { f: i32 } fn make(x: i32) -> S { S { f: x } } \
+             fn f() -> i32 { make(return 1).f } fn main() {}",
+        );
+        let f = func(&module, "@__rx.f");
+        assert!(f.blocks.iter().all(|b| module.blocks[b.0]
+            .insts
+            .iter()
+            .all(|i| !matches!(module.insts[i.0].kind, InstKind::Call { .. }))));
+    }
+
+    /// 初值发散：`[expr; n]` 一个槽也不写。
+    #[test]
+    fn diverging_array_repeat_writes_nothing() {
+        let module = lower("fn g(x: i32) -> i32 { x } fn f() -> i32 { let a = [g(return 1); 1]; 0 } fn main() {}");
+        let f = func(&module, "@__rx.f");
+        let stores = f
+            .blocks
+            .iter()
+            .flat_map(|b| &module.blocks[b.0].insts)
+            .filter(|i| matches!(module.insts[i.0].kind, InstKind::Store { .. }))
+            .count();
+        assert_eq!(stores, 0);
+        let _ = lower("fn f() { let a = [return; 1]; } fn main() {}");
+    }
+
+    /// 短路右支发散：不写槽，但 join 仍从槽里读（左支已经写过）。
+    #[test]
+    fn diverging_short_circuit_rhs_keeps_the_join_load() {
+        let module = lower("fn h(x: bool) -> bool { x } fn f() -> bool { true && h(return true) } fn main() {}");
+        let f = func(&module, "@__rx.f");
+        assert!(f.blocks.iter().any(|b| module.blocks[b.0]
+            .insts
+            .iter()
+            .any(|i| matches!(module.insts[i.0].kind, InstKind::Load(_)))));
     }
 
     /// 结构相等逐字段比较，不走 `Memcpy`（padding 未初始化时会误判）。

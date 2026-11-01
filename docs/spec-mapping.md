@@ -431,7 +431,7 @@ if p.at_ts(EXPR_FIRST) && !(r.forbid_structs && p.at(T!['{'])) { expr(p); }
 | 12 | `&&` | 左 | |
 | 13 | `\|\|` | 左 | |
 | 14（最弱） | `=` `+=` `-=` `*=` `/=` `%=` `&=` `^=` `\|=` `<<=` `>>=` | **右** | 右侧以最低 bp 重新解析，支持 `x = y = z` |
-| 15 | `return` / `break` 带值 | — | **操作数是普通原子**（`nonBlockPrimary` 里的两支），照常参与中缀爬升。`1 + return 2` **合法**（原文说它必须报错，是错的，见下） |
+| 15 | `return` / `break` 带值 | — | **操作数是普通原子**（`nonBlockPrimary` 里的两支），照常参与中缀爬升。`1 + return 2` **语法上合法**（sema 仍会因操作数类型拒它，§7.4） |
 
 **四个必须钉死的点**（都是容易写错的地方）：
 
@@ -737,7 +737,7 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 - **函数体与 `return`**：期望 = 声明返回类型；**发散体满足任意返回类型**；调用一个发散函数，类型是它声明的返回类型（不是 `!`）。
 - **不可达代码**：仍做名字/类型/place 可变性检查；唯一豁免是 place 可变性违规（UB，不要求诊断）；名字错、类型不符、"赋值目标不是 place"在不可达代码里**照报**（`never.md:39-70`）。
 
-**实现口径**：sema 用 `TyKind::Never` 表示发散。`check_expr` 在出口按 `expected` 做 coercion 时会把 `Never` **改写成目标类型**、只在节点上留下 `Coercion::Never` ⇒ 判「某个表达式是否发散」要看 `ty_id == Never || coercion == Some(Never)`，不能只看 `ty_id`。块层能只看 `ty_id`，是因为非尾语句走的是无 `expected` 的 `check_stmt`。⚠ 已知窄口：`let` 初值 / 赋值右值发散时，当前 `check_stmt` / `Assign` 仍返回 `()`，不会把所在块标成 `!`（官方语料零命中，见 [`plan.md`](plan.md) §3.2）。
+**实现口径**：`ExprInfo.diverges: bool` 是一位独立于类型、只增不减的判断位。`typed` 在写 `ty_id` 时顺带置位（`ty_id == Never` 或出口 coercion 是 `Never`——出口的 coercion 会把 `Never` 改写成目标类型，所以位不能靠 `ty_id` 事后反推），组合表达式再由各自的臂 OR 子节点的位：短路 `&&` / `||` 只看左；`if` 有 `else` 时 `cond || (then && else)`；`while` 只看条件；`loop` 无 `break` ⇒ true，否则每个 `break` 都带值且值的位为 true 才 true（裸 `break;` 是正常出口）。块类型 = `位 ? ! : 尾类型 / ()`；非尾块形语句按"类型兼容 `()` **或**自己发散"放行（`statements.md:35-37`）。**已知边界**：尾表达式的*静态类型*仍要满足 expected，位救不了 `fn f() -> i32 { let mut x = 0; x = return 1 }`（赋值表达式的类型是 `()`）和 `fn f() -> bool { g(return 1) }`（`g` 的声明返回类型是 `i32`）；带分号的语句形式才是这一位的服务对象。零尺寸 place / 实参保持 UB（§4）。
 
 ### 7.5 五条"别多做"（这些是 UB，不报错；§4 的 UB 表）
 
