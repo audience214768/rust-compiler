@@ -1,49 +1,67 @@
-use std::iter::Successors;
+use crate::ir::{BlockId, FuncId, Module, Terminator};
 
-use crate::ir::{BlockId, FuncId, Function, Module, Terminator};
-
-/// 一个函数的 CFG；`succ` / `pred` / `reachable` 都按 `BlockId.0` 索引。
+/// 一个函数的 CFG；所有数组按本函数块的下标索引，`blocks[下标]` 取回真实 `BlockId`。
 pub struct Cfg {
-    pub succ: Vec<Vec<BlockId>>,
-    pub pred: Vec<Vec<BlockId>>,
-    pub reachable: Vec<bool>,
+    pub blocks: Vec<BlockId>,
+    pub succ: Vec<Vec<usize>>,
+    pub pred: Vec<Vec<usize>>,
     pub rpo_index: Vec<usize>,
 }
 
 impl Cfg {
-    fn dfs(block_id: BlockId, succ: &Vec<Vec<BlockId>>, rpo_index: &mut Vec<usize>, index: &mut usize) {
-        if succ.is_empty() {
-            rpo_index[block_id.0] = *index;
-            *index += 1;
-        }
-        for successor in succ[block_id.0].iter() {
-            Self::dfs(*successor, succ, rpo_index, index);
-            rpo_index[block_id.0] = *index;
-            *index += 1;
-        }
-    }
-    pub fn build(module: &Module, func_id: FuncId) -> Cfg {
-        let n = module.blocks.len();
-        let mut succ = vec![Vec::new(); n];
-        for block_id in module.funcs[func_id.0].blocks.iter() {
-            succ[block_id.0] = successors(&module.blocks[block_id.0].terminator);
-        }
-        let mut pred = vec![Vec::new(); n];
-        for block_id in module.funcs[func_id.0].blocks.iter() {
-            for &s in &succ[block_id.0] {
-                pred[s.0].push(*block_id);
+    fn dfs(block: usize, succ: &[Vec<usize>], visited: &mut [bool], postorder: &mut Vec<usize>) {
+        visited[block] = true;
+        for &successor in &succ[block] {
+            if !visited[successor] {
+                Self::dfs(successor, succ, visited, postorder);
             }
         }
-        let reachable = reach_from_entry(&module.funcs[func_id.0].blocks, &succ);
-        let mut rpo_index = vec![0, module.funcs[func_id.0].blocks.len()];
-        let mut index = 0;
-        Self::dfs(Function::ENTRY, &succ, &mut rpo_index, &mut index);
-        Cfg { succ, pred, reachable, rpo_index}
+        postorder.push(block);
+    }
+
+    pub fn build(module: &Module, func_id: FuncId) -> Cfg {
+        let blocks = module.funcs[func_id.0].blocks.clone();
+        let n = blocks.len();
+        let mut local = vec![0; module.blocks.len()];
+        for (index, &block_id) in blocks.iter().enumerate() {
+            local[block_id.0] = index;
+        }
+
+        let mut succ = vec![Vec::new(); n];
+        for (index, &block_id) in blocks.iter().enumerate() {
+            for target in successors(&module.blocks[block_id.0].terminator) {
+                succ[index].push(local[target.0]);
+            }
+        }
+
+        let mut pred = vec![Vec::new(); n];
+        for (index, targets) in succ.iter().enumerate() {
+            for &target in targets {
+                pred[target].push(index);
+            }
+        }
+
+        let mut rpo_index = vec![0; n];
+        if n > 0 {
+            let mut visited = vec![false; n];
+            let mut postorder = Vec::new();
+            Self::dfs(0, &succ, &mut visited, &mut postorder);
+            for (rank, &block) in postorder.iter().rev().enumerate() {
+                rpo_index[block] = rank + 1;
+            }
+        }
+
+        Cfg { blocks, succ, pred, rpo_index }
     }
 
     pub fn remove_unreachable(&self, m: &mut Module, func_id: FuncId) {
-        let reachable = &self.reachable;
-        m.funcs[func_id.0].blocks.retain(|b| reachable[b.0]);
+        let reachable = reach_from_entry(&self.succ);
+        let mut index = 0;
+        m.funcs[func_id.0].blocks.retain(|_| {
+            let keep = reachable[index];
+            index += 1;
+            keep
+        });
     }
 }
 
@@ -55,19 +73,18 @@ pub fn successors(t: &Terminator) -> Vec<BlockId> {
     }
 }
 
-/// 从 entry（`blocks[0]`）做一次 DFS。
-fn reach_from_entry(blocks: &[BlockId], succ: &[Vec<BlockId>]) -> Vec<bool> {
+fn reach_from_entry(succ: &[Vec<usize>]) -> Vec<bool> {
     let mut reachable = vec![false; succ.len()];
-    let Some(&entry) = blocks.first() else {
+    if succ.is_empty() {
         return reachable;
-    };
-    let mut stack = vec![entry];
-    reachable[entry.0] = true;
-    while let Some(block_id) = stack.pop() {
-        for successor in succ[block_id.0].iter() {
-            if !reachable[successor.0] {
-                reachable[successor.0] = true;
-                stack.push(*successor);
+    }
+    reachable[0] = true;
+    let mut stack = vec![0usize];
+    while let Some(block) = stack.pop() {
+        for &target in &succ[block] {
+            if !reachable[target] {
+                reachable[target] = true;
+                stack.push(target);
             }
         }
     }
@@ -91,7 +108,7 @@ mod tests {
 
         let before = m.funcs[f.0].blocks.len();
         let cfg = Cfg::build(&m, f);
-        assert!(cfg.succ[m.funcs[f.0].blocks[0].0].is_empty());
+        assert!(cfg.succ[0].is_empty());
         cfg.remove_unreachable(&mut m, f);
 
         assert!(m.funcs[f.0].blocks.len() < before);

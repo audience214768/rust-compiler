@@ -161,7 +161,7 @@ src/
   ir/         # ③ LLVM 形状的内存 IR + 文本 .ll 打印器
   passes/     # ⑤ 各优化 pass
     mod.rs    #   optimize()：按函数跑 pass
-    cfg.rs    #   Cfg：后继 / 前驱 / 从入口可达
+    cfg.rs    #   Cfg：后继 / 前驱 / RPO；可达性在 remove_unreachable 里现算
     dom.rs    #   Dominators：idom + 支配边界
     mem2reg.rs#   使用表、选槽、φ 放置、rename
   backend/    # ④ 指令选择、寄存器分配、汇编输出
@@ -563,7 +563,7 @@ pub struct Checked { pub tables: Tables, pub tys: TyArena }   // ★ 两个都�
 
 **错误流**：`SemError { kind: SemErrorKind, span }` 从 `sema::check` 冒出（**唯一的出口**），driver 一个字不用改。**`lower` 的签名不含 `Result`**——一切可拒绝的东西 sema 都拒过了，失败只可能是我们自己的 bug；`expect()`/`unwrap()` 只许用于**真正的不变量**，一条正例上 panic 就是 `exit(101)`。
 
-**本阶段的形态**：IR 的形状就是 LLVM 的（`Module` / `Function` / `BasicBlock` / `Instruction` / `Value` + φ）；**从第一条指令起就是 SSA**（`alloca`/`load` 的结果本身就是 SSA 值——变量的**内容**不是 SSA 名，**变量所在的地址**才是，mem2reg 只是删指令、改操作数的普通 pass，不改任何类型）；**先降 alloca、再 mem2reg**，φ 全部由 mem2reg 造（§2.3.3），**每一个中间状态都是合法的 `.ll`**。
+**本阶段的形态**：IR 的形状就是 LLVM 的（`Module` / `Function` / `BasicBlock` / `Instruction` / `Value` + φ）；**从第一条指令起就是 SSA**（`alloca`/`load` 的结果本身就是 SSA 值——变量的**内容**不是 SSA 名，**变量所在的地址**才是，mem2reg 只是删指令、改操作数的普通 pass，不改任何类型）；**先降 alloca、再 mem2reg**，φ 全部由 mem2reg 造（§2.3.3）；**lowering 的每个阶段产物都是合法的 `.ll`**（mem2reg 内部的空 φ 不打印，rename 结束才完整）。
 
 ### 2.2 维护的数据结构
 
@@ -1498,11 +1498,11 @@ join:
 
 **前置条件只有一个谓词 `is_promotable`**：一个 alloca 可提升 ⟺ 它的类型是标量 **且** 它的 `ptr` 值的使用**只有 `Load`/`Store`**（没进过调用、没当过 `GEP` 的基址、没被 `store` 出去）。不满足就**留在内存里**——`Vec` / 被取地址的局部自动落选。
 
-**入口先删不可达块**：从入口做一次可达性标记，没被标到的块全删——lowering 会留下它们（§2.3.2 三：封口后接着降的那块、两支都 `return` 之后的那个 join、落在不可达位置上的整个循环）。⚠ 判据必须是"**从入口可达**"而不是"没有前驱"：`fn f() { return; while c { } }` 留下的是一整片**没有入口的环**，按前驱删会删出死循环。支配树 / 支配边界 / 活跃性全都建立在"从入口可达"上，带着不可达块跑会算出没有意义的支配关系；这一步很小，但必须先跑。
+**入口先删不可达块**：`remove_unreachable` 从入口做一次可达性标记（只在需要删块时现算，不存进 `Cfg`），没被标到的块全删——lowering 会留下它们（§2.3.2 三：封口后接着降的那块、两支都 `return` 之后的那个 join、落在不可达位置上的整个循环）。⚠ 判据必须是"**从入口可达**"而不是"没有前驱"：`fn f() { return; while c { } }` 留下的是一整片**没有入口的环**，按前驱删会删出死循环。支配树 / 支配边界 / 活跃性全都建立在"从入口可达"上，带着不可达块跑会算出没有意义的支配关系；这一步很小，但必须先跑。
 
 算法是教科书流程：支配树（Cooper–Harvey–Kennedy 迭代法）→ 支配边界 → 在定义块的迭代 DF 上放 φ → 沿支配树 DFS rename（每个 alloca 一个"当前定义"栈）→ 把死掉的 `Alloca`/`Load`/`Store` 打成墓碑。
 
-代码落点：`src/passes/cfg.rs` 的 `Cfg`（后继 / 前驱 / 从入口可达）、`dom.rs` 的 `Dominators`（`idom` 与 `frontier`）、`mem2reg.rs` 的 `run` 串起"删不可达块 → 使用表 / 支配树 → 选槽 → 放 φ → rename"；`is_promotable` / `place_phis` / `rename` 是待填的算法，其余（可达性、使用表、操作数编号）是已经写好的机械部分。
+代码落点：`src/passes/cfg.rs` 的 `Cfg`（后继 / 前驱 / RPO；可达性在 `remove_unreachable` 里现算）、`dom.rs` 的 `Dominators`（`idom` 与 `frontier`）、`mem2reg.rs` 的 `run` 串起"删不可达块 → 使用表 / 支配树 → 选槽 → 放 φ → rename"；`is_promotable` / `place_phis` / `rename` 均已在 `mem2reg.rs` 落地。
 
 mem2reg 的**正确性标准**：它**必须保持**下面的不变式 6（用的定义支配用点）——内存形态下这条是白拿的，SSA 形态下要靠 φ 的放置保住。
 

@@ -340,10 +340,6 @@ pub struct Function {
     pub span: Span,
 }
 
-impl Function {
-    pub const ENTRY: BlockId = BlockId(0);
-}
-
 pub struct Module {
     pub funcs: Vec<Function>,
     pub blocks: Vec<BasicBlock>,
