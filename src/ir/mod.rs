@@ -67,7 +67,7 @@ pub fn is_aggregate(tys: &TyArena, ty: TyId) -> bool {
 }
 
 pub enum ConstKind {
-    Int(i64),
+    Int(i32),
     Zero,
     /// 空指针；类型必须是 `Ptr(_)`（`Zero` 不得挂指针）。
     Null,
@@ -102,7 +102,6 @@ pub enum ValueKind {
     },
     Const(ConstId),
     Global(GlobalId),
-    Func(FuncId),
 }
 
 
@@ -166,11 +165,6 @@ pub enum CmpOp {
     Ult, Ule, Ugt, Uge,
 }
 
-pub enum Callee {
-    Direct(FuncId),
-    Indirect(ValueId),
-}
-
 pub enum MemLen {
     Const(u32),
     Value(ValueId),
@@ -208,7 +202,7 @@ pub enum InstKind {
         val: ValueId,
     },
     Call {
-        callee: Callee,
+        callee: FuncId,
         args: Vec<ValueId>,
     },
     Alloca(TyId),
@@ -237,14 +231,7 @@ impl InstKind {
                 }));
                 out
             }
-            InstKind::Call { callee, args } => {
-                let mut out = Vec::new();
-                if let Callee::Indirect(value) = callee {
-                    out.push(*value);
-                }
-                out.extend(args.iter().copied());
-                out
-            }
+            InstKind::Call { args, .. } => args.clone(),
             InstKind::Alloca(_) | InstKind::Nop => Vec::new(),
             InstKind::Memcpy { dst, src, len } => {
                 let mut out = vec![*dst, *src];
@@ -287,17 +274,8 @@ impl InstKind {
                     }
                 }
             }
-            InstKind::Call { callee, args } => {
-                let base = if let Callee::Indirect(v) = callee {
-                    if index == 0 {
-                        *v = value;
-                        return;
-                    }
-                    1
-                } else {
-                    0
-                };
-                if let Some(arg) = args.get_mut((index - base) as usize) {
+            InstKind::Call { args, .. } => {
+                if let Some(arg) = args.get_mut(index as usize) {
                     *arg = value;
                 }
             }
@@ -528,7 +506,7 @@ impl Module {
         self.start_function(name, ret, None, params, Linkage::External, var_args, span, false)
     }
 
-    fn const_int(&mut self, value: i64, ty: IrTy) -> ValueId {
+    fn const_int(&mut self, value: i32, ty: IrTy) -> ValueId {
         let cid = self.push_const(ConstKind::Int(value), ty);
         self.push_value(ValueKind::Const(cid), ty)
     }
@@ -601,15 +579,8 @@ mod tests {
             &[0, 1, 2],
         );
         round_trip(
-            InstKind::Call { callee: Callee::Direct(FuncId(0)), args: vec![ValueId(0), ValueId(1)] },
+            InstKind::Call { callee: FuncId(0), args: vec![ValueId(0), ValueId(1)] },
             &[0, 1],
-        );
-        round_trip(
-            InstKind::Call {
-                callee: Callee::Indirect(ValueId(0)),
-                args: vec![ValueId(1), ValueId(2)],
-            },
-            &[0, 1, 2],
         );
         round_trip(InstKind::Alloca(TyId(0)), &[]);
         round_trip(InstKind::Nop, &[]);

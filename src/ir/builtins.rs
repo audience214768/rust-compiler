@@ -4,7 +4,7 @@ use crate::frontend::Span;
 use crate::sema::tables::TyId;
 use crate::sema::{Builtin, TyArena, TyKind};
 
-use super::{BlockId, BinOp, Callee, ConstKind, FuncId, InstKind, IrTy, Linkage, MemLen, Module, Terminator, ValueId, ValueKind, is_aggregate, GepIndex, CmpOp};
+use super::{BlockId, BinOp, ConstKind, FuncId, InstKind, IrTy, Linkage, MemLen, Module, Terminator, ValueId, ValueKind, is_aggregate, GepIndex, CmpOp};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum HelperKind {
@@ -150,7 +150,7 @@ impl Helpers {
                 let func = self.runtime_fn(module, RuntimeSym::GetI32, span);
                 Some(module.emit_value(
                     block,
-                    InstKind::Call { callee: Callee::Direct(func), args: Vec::new() },
+                    InstKind::Call { callee: func, args: Vec::new() },
                     IrTy::I32,
                     span,
                 ))
@@ -164,7 +164,7 @@ impl Helpers {
                 let func = self.runtime_fn(module, sym, span);
                 module.emit_void(
                     block,
-                    InstKind::Call { callee: Callee::Direct(func), args: vec![args[0]] },
+                    InstKind::Call { callee: func, args: vec![args[0]] },
                     span,
                 );
                 None
@@ -216,14 +216,14 @@ impl Helpers {
                         let size = module.tys.size_of(inner);
                         let align = module.tys.align_of(inner);
                         let alloc = self.runtime_fn(module, RuntimeSym::Alloc, span);
-                        let size_const = module.push_const(ConstKind::Int(size as i64), IrTy::I32);
+                        let size_const = module.push_const(ConstKind::Int(size as i32), IrTy::I32);
                         let size_value = module.push_value(ValueKind::Const(size_const), IrTy::I32);
-                        let align_const = module.push_const(ConstKind::Int(align as i64), IrTy::I32);
+                        let align_const = module.push_const(ConstKind::Int(align as i32), IrTy::I32);
                         let align_value = module.push_value(ValueKind::Const(align_const), IrTy::I32);
                         let ptr = module.emit_value(
                             block,
                             InstKind::Call {
-                                callee: Callee::Direct(alloc),
+                                callee: alloc,
                                 args: vec![size_value, align_value],
                             },
                             IrTy::Ptr(inner),
@@ -262,7 +262,7 @@ impl Helpers {
                         let func = self.ensure(module, HelperKind::Clone, ty_id, span);
                         Some(module.emit_value(
                             block,
-                            InstKind::Call { callee: Callee::Direct(func), args: vec![args[0]] },
+                            InstKind::Call { callee: func, args: vec![args[0]] },
                             IrTy::Ptr(inner),
                             span,
                         ))
@@ -272,7 +272,7 @@ impl Helpers {
                         let func = self.ensure(module, HelperKind::Clone, ty_id, span);
                         module.emit_void(
                             block,
-                            InstKind::Call { callee: Callee::Direct(func), args: vec![dst, args[0]] },
+                            InstKind::Call { callee: func, args: vec![dst, args[0]] },
                             span,
                         );
                         Some(dst)
@@ -292,7 +292,7 @@ impl Helpers {
                 let TyKind::Array { len, .. } = module.tys.kind_of(ty) else {
                     unreachable!("ArrayLen 的载荷应当是数组");
                 };
-                let const_id = module.push_const(ConstKind::Int(len as i64), IrTy::I32);
+                let const_id = module.push_const(ConstKind::Int(len as i32), IrTy::I32);
                 Some(module.push_value(ValueKind::Const(const_id), IrTy::I32))
             }
             Builtin::VecLen(ty_id) => {
@@ -351,7 +351,7 @@ impl Helpers {
                 let func = self.ensure(module, HelperKind::VecPush, ty_id, span);
                 module.emit_void(
                     block,
-                    InstKind::Call { callee: Callee::Direct(func), args: args.to_vec() },
+                    InstKind::Call { callee: func, args: args.to_vec() },
                     span,
                 );
                 None
@@ -366,14 +366,14 @@ impl Helpers {
                     all.extend_from_slice(args);
                     module.emit_void(
                         block,
-                        InstKind::Call { callee: Callee::Direct(func), args: all },
+                        InstKind::Call { callee: func, args: all },
                         span,
                     );
                     Some(dst)
                 } else if module.tys.size_of(elem) == 0 {
                     module.emit_void(
                         block,
-                        InstKind::Call { callee: Callee::Direct(func), args: args.to_vec() },
+                        InstKind::Call { callee: func, args: args.to_vec() },
                         span,
                     );
                     None
@@ -381,7 +381,7 @@ impl Helpers {
                     let ret = IrTy::of(&module.tys, elem);
                     Some(module.emit_value(
                         block,
-                        InstKind::Call { callee: Callee::Direct(func), args: args.to_vec() },
+                        InstKind::Call { callee: func, args: args.to_vec() },
                         ret,
                         span,
                     ))
@@ -406,7 +406,7 @@ fn build_get_i32(module: &mut Module, span: Span, scanf: FuncId, fmt: ValueId) -
     let slot = builder.alloca(module, i32_ty, span);
     builder.emit_value(
         module,
-        InstKind::Call { callee: Callee::Direct(scanf), args: vec![fmt, slot] },
+        InstKind::Call { callee: scanf, args: vec![fmt, slot] },
         IrTy::I32,
         span,
     );
@@ -435,7 +435,7 @@ fn build_print(
     let value = builder.param(module, 0);
     builder.emit_value(
         module,
-        InstKind::Call { callee: Callee::Direct(printf), args: vec![fmt, value] },
+        InstKind::Call { callee: printf, args: vec![fmt, value] },
         IrTy::I32,
         span,
     );
@@ -444,7 +444,7 @@ fn build_print(
 }
 
 fn i32_const(module: &mut Module, value: i32) -> ValueId {
-    let cid = module.push_const(ConstKind::Int(value as i64), IrTy::I32);
+    let cid = module.push_const(ConstKind::Int(value as i32), IrTy::I32);
     module.push_value(ValueKind::Const(cid), IrTy::I32)
 }
 
@@ -541,7 +541,7 @@ fn build_push(helpers: &mut Helpers, module: &mut Module, job: Job) {
     let alloc = helpers.runtime_fn(module, RuntimeSym::Alloc, job.span);
     let new_data = builder.emit_value(
         module,
-        InstKind::Call { callee: Callee::Direct(alloc), args: vec![bytes, align] },
+        InstKind::Call { callee: alloc, args: vec![bytes, align] },
         IrTy::Ptr(elem),
         job.span,
     );
@@ -800,7 +800,7 @@ fn emit_clone_at(
             let func = helpers.ensure(module, HelperKind::Clone, ty, span);
             let ptr = builder.emit_value(
                 module,
-                InstKind::Call { callee: Callee::Direct(func), args: vec![src] },
+                InstKind::Call { callee: func, args: vec![src] },
                 IrTy::Ptr(inner),
                 span,
             );
@@ -810,7 +810,7 @@ fn emit_clone_at(
             let func = helpers.ensure(module, HelperKind::Clone, ty, span);
             builder.emit_void(
                 module,
-                InstKind::Call { callee: Callee::Direct(func), args: vec![dst, src] },
+                InstKind::Call { callee: func, args: vec![dst, src] },
                 span,
             );
         }
@@ -833,7 +833,7 @@ fn build_clone(helpers: &mut Helpers, module: &mut Module, job: Job) {
         let alloc = helpers.runtime_fn(module, RuntimeSym::Alloc, span);
         let new_ptr = builder.emit_value(
             module,
-            InstKind::Call { callee: Callee::Direct(alloc), args: vec![size, align] },
+            InstKind::Call { callee: alloc, args: vec![size, align] },
             IrTy::Ptr(inner),
             span,
         );
@@ -982,7 +982,7 @@ fn build_clone(helpers: &mut Helpers, module: &mut Module, job: Job) {
             let new_data = builder.emit_value(
                 module,
                 InstKind::Call {
-                    callee: Callee::Direct(alloc),
+                    callee: alloc,
                     args: vec![bytes, elem_align],
                 },
                 IrTy::Ptr(inner),
@@ -1062,7 +1062,7 @@ fn build_clone(helpers: &mut Helpers, module: &mut Module, job: Job) {
 }
 
 fn bool_const(module: &mut Module, value: bool) -> ValueId {
-    let cid = module.push_const(ConstKind::Int(value as i64), IrTy::I1);
+    let cid = module.push_const(ConstKind::Int(value as i32), IrTy::I1);
     module.push_value(ValueKind::Const(cid), IrTy::I1)
 }
 
@@ -1090,7 +1090,7 @@ fn emit_eq_at(
             let func = helpers.ensure(module, HelperKind::Eq, ty, span);
             builder.emit_value(
                 module,
-                InstKind::Call { callee: Callee::Direct(func), args: vec![lhs, rhs] },
+                InstKind::Call { callee: func, args: vec![lhs, rhs] },
                 IrTy::I1,
                 span,
             )
@@ -1338,7 +1338,7 @@ fn build_alloc(module: &mut Module, span: Span) -> FuncId {
     let p = builder.emit_value(
         module,
         InstKind::Call {
-            callee: Callee::Direct(malloc),
+            callee: malloc,
             args: vec![size],
         },
         ptr,

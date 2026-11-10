@@ -17,7 +17,7 @@
 
 - 官方**运行器也是模板提供的**（[`scripts/test.py`](../scripts/test.py) + [`config.mk`](../config.mk)），不必自己写——**但它主动跳过 `lex`/`parse` 两个 stage**（`scripts/test.py:190`），所以 W4 那 495 个点仍要自写运行器（[`plan.md`](plan.md) §2.1）。✅ 2026-09-27：`scripts/stage_test.py` 就是这个运行器，覆盖 `lex`/`parse`/`semantic` 三段。
 - `tests/custom/` 装**我们自己写的小语料**——复现某个 bug、锁定某个边界，**不是**用来凑覆盖率。
-- 完整接入过程、`config.mk` 四条命令的契约、以及 macOS 上编译 REIMU 的补丁，见 [`plan.md`](plan.md) §2.2。
+- 完整接入过程、`config.mk` 五条命令的契约、以及 macOS 上编译 REIMU 的补丁，见 [`plan.md`](plan.md) §2.2。
 
 ---
 
@@ -331,7 +331,7 @@ parse_function                 解析 fn main() { ... }
 
 下次读 token 时自然看到 `Gt`。**这就是 lexer 必须一次性把 token 收进 `Vec<Token>`、不能流式喂给 parser 的唯一必需理由**（§1.4）；完整轨迹见 §1.6.2。
 
-分界是「**类型上下文 + 表达式前缀位置** vs **表达式中缀位置**」：类型里（`Vec<Vec<i32>>` 的闭合、`&&i32`、`as` 之后的 `<`）和表达式**前缀**位置的 `&&x`（借用，得到 `Ref{false}(Ref{false}(x))`）都切；表达式中缀位置的 `1 >> 2`、`a && b` 一律照普通 token 吃。正/负清单与 `Shl` 那处规范自相矛盾见 [`spec-mapping.md`](spec-mapping.md) §1.2 与 [`plan.md`](plan.md) §3.1 Q10。
+分界是「**类型上下文 + 表达式前缀位置** vs **表达式中缀位置**」：类型里（`Vec<Vec<i32>>` 的闭合、`&&i32`、`as` 之后的 `<`）和表达式**前缀**位置的 `&&x`（借用，得到 `Ref{false}(Ref{false}(x))`）都切；表达式中缀位置的 `1 >> 2`、`a && b` 一律照普通 token 吃。正/负清单与 `Shl` 那处规范自相矛盾见 [`spec-mapping.md`](spec-mapping.md) §1.2 与 [`plan.md`](plan.md) §3.2 Q10。
 
 #### 1.5.2 优先级爬升
 
@@ -354,7 +354,7 @@ parse_function                 解析 fn main() { ... }
 同一个表达式出现在不同位置时，「到哪里为止」的规则不同。三条边界各解决一个歧义（表与结论见 arch.md §1.5.3）：
 
 - **条件边界**的两个限制（`forbid_structs` / `prefer_stmt`）**按值传参**给 `parse_expr_bp(min_bp, r)`，不做字段的存/恢复（2026-09-22 改，理由见 §1.2.1 那个改动说明）。于是"进一个普通表达式上下文"就等于"传 `VALUE` 常量"：`(` `[`、调用实参、数组元素、字段值、块体、`break`/`return` 的操作数全都是这一条，**没有"最容易漏的进入点"这回事了**。**运算符内部（前缀的操作数、中缀的右侧）走的是 `r.sub()`——不是"原样继承"**（2026-09-23 订正，原文写的是前者）：`.g4` 两条链的运算符右侧写的都是**普通链**——`statementUnaryExpression : unaryOperator unaryExpression`（`:583`）、`statementMultiplicativeExpression : statementCastExpression (multiplicativeOperator castExpression)*`（`:564`）——所以**「我在语句位置」这件事不往运算符里面传**（`prefer_stmt` 重置），而 `forbid_structs` 反过来**必须一路带下去**：条件的链是 `conditionUnaryExpression : unaryOperator conditionUnaryExpression`（`:384`）、`conditionCastExpression (multiplicativeOperator conditionCastExpression)*`（`:368`），于是 `if f(S{x:1}) && S { }` 里第二个 `S {` 还得是体块，`if &S { x: 1 } { }` 里 `&` 后的 `{` 也是。⇒ `sub()` = 「语句性重置、条件限制继承」，两处都是它（`v = {1}&2;` 靠 `prefer_stmt` 重置这条；`&S {` 靠 `forbid_structs` 继承这条）。
-- **两个边界规则共用同一只开关**：`break` 操作数的判据是「能起表达式 **且不是**（`forbid_structs` 且下一个是 `{`）」，用到的正是条件边界那个标志。⇒ `if break {}` 里 `{}` 留给 `if` 当体块，而语句位置的 `loop { break { 9 }; }` 里 `{9}` 是 `break` 的值。**`break` 是唯一有这个判据的**：`return` 的操作数按 `VALUE` 解、`continue` 干脆没有操作数。依据是 `.g4:626` 的 `BREAK conditionBreakExpression?`（对比 `:627` 的 `RETURN conditionExpression?`——文法故意不对称）。**规范书对这两条都没有规则**（细则与出处对照见 [`spec-mapping.md`](spec-mapping.md) §2.9.1，已列为 [`plan.md`](plan.md) §3.1 Q17 待问助教）⇒ 答复前按 `.g4` + 语料实现。`return` 侧剩下的差异只有「条件里 `return S{x:1}` 算不算结构体字面量」这一处，全语料零命中。
+- **两个边界规则共用同一只开关**：`break` 操作数的判据是「能起表达式 **且不是**（`forbid_structs` 且下一个是 `{`）」，用到的正是条件边界那个标志。⇒ `if break {}` 里 `{}` 留给 `if` 当体块，而语句位置的 `loop { break { 9 }; }` 里 `{9}` 是 `break` 的值。**`break` 是唯一有这个判据的**：`return` 的操作数按 `VALUE` 解、`continue` 干脆没有操作数。依据是 `.g4:626` 的 `BREAK conditionBreakExpression?`（对比 `:627` 的 `RETURN conditionExpression?`——文法故意不对称）。**规范书对这两条都没有规则**（细则与出处对照见 [`spec-mapping.md`](spec-mapping.md) §2.9.1，结论见 [`plan.md`](plan.md) §3.2 Q17）⇒ 按 `.g4` + 语料实现。`return` 侧剩下的差异只有「条件里 `return S{x:1}` 算不算结构体字面量」这一处，全语料零命中。
 
 **`;` 的强制性三档的来历**（规则本身见 arch.md §1.5.3）：判据都是「**后缀跑完之后** lhs 还是不是块形式」——本文件早先只写了"吃 `;` 成功 = 语句、继续循环"，那**漏了第三档**，照它实现会拒掉 `parser/accept/block-expr-statement-vs-expr-9daf5fa6c1.rx` 与 codegen 的 `acc-both-parser-representations…rx`。2026-09-23 补第三档。
 
@@ -579,9 +579,9 @@ DeriveName      -> `Copy` | `Clone` | `PartialEq` | `Eq`
 
 ---
 
-## A. 从 `plan.md` §3.1 搬来的「已答问题」（2026-10-01）
+## A. 从旧 `plan.md` §3.1 搬来的「已答问题」（2026-10-01）
 
-[`plan.md`](plan.md) §3.1 只留在处理的疑问；这些**已答且不再被别的文档按编号引用**的条目原文照录在这里（编号不变，方便按 `Q1` 这样的旧引用回查）。**Q10 / Q11 虽也已答，但 [`arch.md`](arch.md) 与 [`spec-mapping.md`](spec-mapping.md) 按编号引用它们，仍留在 plan.md**。
+这些**已答且不再被别的文档按编号引用**的条目原文照录在这里（编号不变，方便按 `Q1` 这样的旧引用回查）。仍在 [`plan.md`](plan.md) §3.2 索引里的只有 Q6 / Q10 / Q11 / Q14 / Q17 / Q18 / Q20——它们被 [`arch.md`](arch.md) 与 [`spec-mapping.md`](spec-mapping.md) 按编号引用。
 
 | # | 问题 | 状态 / 影响 |
 |---|---|---|

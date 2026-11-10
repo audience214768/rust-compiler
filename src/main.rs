@@ -1,3 +1,4 @@
+mod backend;
 mod frontend;
 mod sema;
 mod ir;
@@ -29,6 +30,7 @@ fn main() {
     let mut entry = String::from("crate");
     let mut emit_ll = false;
     let mut opt = false;
+    let mut no_opt = false;
 
     for arg in &args[1..] {
         if let Some(value) = arg.strip_prefix("--stage=") {
@@ -39,6 +41,8 @@ fn main() {
             emit_ll = true;
         } else if arg == "--opt" {
             opt = true;
+        } else if arg == "--no-opt" {
+            no_opt = true;
         } else if arg.starts_with("--") {
             eprintln!("未知选项 {arg}");
             process::exit(2);
@@ -52,7 +56,7 @@ fn main() {
 
     let Some(path) = path else {
         eprintln!(
-            "用法: {} <源文件> [--stage=<阶段>] [--entry=<入口>] [--emit-ll] [--opt]",
+            "用法: {} <源文件> [--stage=<阶段>] [--entry=<入口>] [--emit-ll] [--opt] [--no-opt]",
             args[0]
         );
         eprintln!("  --stage  {}（默认 optimization）", STAGES.join(" | "));
@@ -62,6 +66,7 @@ fn main() {
         );
         eprintln!("  --emit-ll  跑到中端为止，把 .ll 打到 stdout（`> out.ll` 即得文件）");
         eprintln!("  --opt      --emit-ll 之前先跑中端优化（目前只有 mem2reg）");
+        eprintln!("  --no-opt   后端路径跳过中端优化（调试用，隔离后端 bug）");
         process::exit(2);
     };
 
@@ -80,16 +85,20 @@ fn main() {
         eprintln!("--emit-ll 要跑到中端，与 --stage={stage} 冲突");
         process::exit(2);
     }
-    // 优化跑在中端之后；后端还没接上，所以现在只能跟 `--emit-ll` 一起用。
+    // `--opt` 只表达 `--emit-ll` 旁路要不要优化；后端路径默认优化，用 `--no-opt` 关闭。
     if opt && !emit_ll {
-        eprintln!("--opt 目前只接在 --emit-ll 后面（后端还没接）");
+        eprintln!("--opt 只接在 --emit-ll 后面（后端路径默认优化，可用 --no-opt 关闭）");
+        process::exit(2);
+    }
+    if no_opt && (emit_ll || matches!(stage.as_str(), "lex" | "parse" | "semantic")) {
+        eprintln!("--no-opt 只作用于 --stage=codegen/optimization");
         process::exit(2);
     }
 
     // 递归下降遇到深嵌套会爆栈（"被信号打死" = 判分失败）⇒ 放进大栈线程跑。
     let worker = std::thread::Builder::new()
         .stack_size(STACK_SIZE)
-        .spawn(move || compile(&path, &stage, &entry, emit_ll, opt))
+        .spawn(move || compile(&path, &stage, &entry, emit_ll, opt, no_opt))
         .expect("无法创建编译线程");
     // panic 是内部错误，别翻译成 exit(1)：那会让负例靠崩溃通过（假绿）。
     if worker.join().is_err() {
@@ -101,7 +110,7 @@ fn main() {
 const STACK_SIZE: usize = 64 << 20;
 
 /// 读文件 → 校验 → 归一化 → 按 `--stage=` 分发（外加旁路的 `--emit-ll`）。跑在大栈线程里。
-fn compile(path: &str, stage: &str, entry: &str, emit_ll: bool, opt: bool) -> ! {
+fn compile(path: &str, stage: &str, entry: &str, emit_ll: bool, opt: bool, no_opt: bool) -> ! {
     let raw = match fs::read(path) {
         Ok(b) => b,
         Err(e) => {
@@ -126,7 +135,6 @@ fn compile(path: &str, stage: &str, entry: &str, emit_ll: bool, opt: bool) -> ! 
     let src = normalize(&raw);
 
     // `.ll` 不在 `--stage=` 的取值里：它是中端的旁路产物（`arch.md` §0.5.1）。
-    // 后端还没接上，所以这次编译就止步于中端。
     if emit_ll {
         run_emit_ll(path, &src, opt);
     }
@@ -135,12 +143,8 @@ fn compile(path: &str, stage: &str, entry: &str, emit_ll: bool, opt: bool) -> ! 
         "lex" => dump_tokens(path, &src),
         "parse" => run_parse(path, &src, entry),
         "semantic" => run_semantic(path, &src),
-        _ => {
-            // codegen / optimization 还没接上。诚实地拒，不要拿"只跑词法然后
-            // exit(0)"冒充——那会让整批用例假过。
-            eprintln!("{path}: --stage={stage} 尚未实现（当前到 semantic）");
-            process::exit(1);
-        }
+        "codegen" | "optimization" => run_codegen(path, &src, !no_opt),
+        _ => unreachable!("--stage 已在 main 里校验"),
     }
 }
 
@@ -195,11 +199,8 @@ fn run_semantic(path: &str, src: &[u8]) -> ! {
     }
 }
 
-/// `--emit-ll`：解析 → 语义 → lowering → printer，把 `.ll` 打到 stdout。
-///
-/// 中端的两个入口（`arch.md` §2.1）：`lower::program` 把 `Checked` 按值收走
-/// （`tys` 移进 `Module`），`printer::print` 只读 `Module`。
-fn run_emit_ll(path: &str, src: &[u8], opt: bool) -> ! {
+/// 中端前半段：解析 → 语义 → lowering。`--emit-ll` 与后端两个出口共用。
+fn lower_module(path: &str, src: &[u8]) -> ir::Module {
     let ast = match parser::parse_crate(src) {
         Ok(ast) => ast,
         Err(e) => report(path, src, &e),
@@ -208,13 +209,34 @@ fn run_emit_ll(path: &str, src: &[u8], opt: bool) -> ! {
         Ok(checked) => checked,
         Err(e) => die(path, src, e.span, e.message(src)),
     };
-    let mut module = lower::program(&ast, src, checked);
+    lower::program(&ast, src, checked)
+}
+
+/// `--emit-ll`：中端 → printer，把 `.ll` 打到 stdout。
+///
+/// 中端的两个入口（`arch.md` §2.1）：`lower::program` 把 `Checked` 按值收走
+/// （`tys` 移进 `Module`），`printer::print` 只读 `Module`。
+fn run_emit_ll(path: &str, src: &[u8], opt: bool) -> ! {
+    let mut module = lower_module(path, src);
     if opt {
         passes::optimize(&mut module);
     }
 
     // `process::exit` 不跑析构 ⇒ 显式 flush，别把末尾留在缓冲里。
     let text = printer::print(&module);
+    let mut out = io::stdout();
+    out.write_all(text.as_bytes()).ok();
+    out.flush().ok();
+    process::exit(0);
+}
+
+/// `--stage=codegen/optimization`：中端 → 后端，把 `.s` 打到 stdout。
+fn run_codegen(path: &str, src: &[u8], optimize: bool) -> ! {
+    let mut module = lower_module(path, src);
+    if optimize {
+        passes::optimize(&mut module);
+    }
+    let text = backend::generate(&module);
     let mut out = io::stdout();
     out.write_all(text.as_bytes()).ok();
     out.flush().ok();

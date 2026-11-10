@@ -8,7 +8,7 @@ use crate::sema::tables::{Category, Checked, Coercion, Tables, TyId};
 use crate::sema::{BindingId, ValueSym, TyKind, ConstVal, Builtin};
 
 use super::Module;
-use super::{BlockId, ValueId, FuncId, InstKind, IrTy, MemLen, ConstKind, ValueKind, CmpOp, UnOp, is_aggregate, GepIndex, Terminator, Callee, Linkage};
+use super::{BlockId, ValueId, FuncId, InstKind, IrTy, MemLen, ConstKind, ValueKind, CmpOp, UnOp, is_aggregate, GepIndex, Terminator, Linkage};
 use super::builtins::{HelperKind, Helpers};
 
 struct LowerCtx<'a> {
@@ -401,7 +401,7 @@ impl<'a> LowerCtx<'a> {
                 let func = self.helpers.ensure(self.module, HelperKind::Eq, inner, span);
                 self.emit_value(
                     InstKind::Call {
-                        callee: Callee::Direct(func),
+                        callee: func,
                         args: vec![lhs_value, rhs_value],
                     },
                     IrTy::I1,
@@ -412,7 +412,7 @@ impl<'a> LowerCtx<'a> {
                 let func = self.helpers.ensure(self.module, HelperKind::Eq, lhs_ty, span);
                 self.emit_value(
                     InstKind::Call {
-                        callee: Callee::Direct(func),
+                        callee: func,
                         args: vec![lhs_value, rhs_value],
                     },
                     IrTy::I1,
@@ -502,12 +502,12 @@ impl<'a> LowerCtx<'a> {
                 match lit {
                     Lit::Int { value, .. } => {
                         let ir_ty = IrTy::of(&self.module.tys, self.tables.exprs[expr_id.0].ty_id.unwrap());
-                        let const_id = self.module.push_const(ConstKind::Int(*value), ir_ty);
+                        let const_id = self.module.push_const(ConstKind::Int(*value as i32), ir_ty);
                         Some(self.module.push_value(ValueKind::Const(const_id), ir_ty))
                     }
                     Lit::Bool(bool) => {
                         let ir_ty = IrTy::of(&self.module.tys, self.tables.exprs[expr_id.0].ty_id.unwrap());
-                        let const_id = self.module.push_const(ConstKind::Int(*bool as i64), ir_ty);
+                        let const_id = self.module.push_const(ConstKind::Int(*bool as i32), ir_ty);
                         Some(self.module.push_value(ValueKind::Const(const_id), ir_ty))
                     }
                 }
@@ -520,11 +520,11 @@ impl<'a> LowerCtx<'a> {
                     Some(ValueSym::Const(item_id)) => {
                         match self.tables.const_values[&item_id].0 {
                             ConstVal::Int(value) => {
-                                let const_id = self.module.push_const(ConstKind::Int(value), IrTy::I32);
+                                let const_id = self.module.push_const(ConstKind::Int(value as i32), IrTy::I32);
                                 Some(self.module.push_value(ValueKind::Const(const_id), IrTy::I32))
                             }
                             ConstVal::Bool(value) => {
-                                let const_id = self.module.push_const(ConstKind::Int(value as i64), IrTy::I1);
+                                let const_id = self.module.push_const(ConstKind::Int(value as i32), IrTy::I1);
                                 Some(self.module.push_value(ValueKind::Const(const_id), IrTy::I1))
                             }
                         }
@@ -967,14 +967,14 @@ impl<'a> LowerCtx<'a> {
             let mut all = Vec::with_capacity(args.len() + 1);
             all.push(dst);
             all.extend(args);
-            self.emit_void(InstKind::Call { callee: Callee::Direct(func), args: all }, span);
+            self.emit_void(InstKind::Call { callee: func, args: all }, span);
             Some(dst)
         } else if matches!(self.module.tys.kind_of(ret_ty), TyKind::Unit | TyKind::Never) {
-            self.emit_void(InstKind::Call { callee: Callee::Direct(func), args }, span);
+            self.emit_void(InstKind::Call { callee: func, args }, span);
             None
         } else {
             let ir_ret = IrTy::of(&self.module.tys, ret_ty);
-            Some(self.emit_value(InstKind::Call { callee: Callee::Direct(func), args }, ir_ret, span))
+            Some(self.emit_value(InstKind::Call { callee: func, args }, ir_ret, span))
         }
     }
     fn lower_builtin_call(
@@ -1104,7 +1104,7 @@ impl<'a> LowerCtx<'a> {
         let entry = self.module.funcs[wrapper.0].blocks[0];
         self.module.emit_void(
             entry,
-            InstKind::Call { callee: Callee::Direct(main_fn), args: Vec::new() },
+            InstKind::Call { callee: main_fn, args: Vec::new() },
             span,
         );
         let zero = self.module.const_int(0, IrTy::I32);

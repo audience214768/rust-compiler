@@ -83,18 +83,18 @@ let nested: Vec<Vec<i32>>=Vec::<Vec<i32>>::new();
 
 **不需要"看首 token 决定走哪个入口"那层路由**（2026-09-23 删）：`prefer_stmt` 只在 lhs 是块形式时才起作用，而块形式只能来自那 4 个块形式原子（`{` `if` `while` `loop`；`(` `-` `!` `*` `&` 标识符 字面量都不算），首 token 不是它们时传 `STATEMENT` 与传 `VALUE` 逐字节相同 ⇒ 路由是冗余的，少一处要同步维护的东西。
 
-**后缀第一步的完整依据**：语句位置且 lhs 是块形式时，**第一个后缀不许是 `(` / `[`**，只许 `.`；一旦吃下任何后缀，块形式身份就没了，后续一切恢复正常。这条是为了让 `while c {break}();` 读成 `while c {break}; ();` 而不是 `while c { break(); }`。**规范书只有 `statements.md:49` 的枚举**（"postfix field accesses or method calls may continue"，= `.` 那一支）撑着，"后缀之后身份消失"与"`(`/`[` 不行"两句书上都没写（`.g4:493/588-590` 只给 `dotSuffix`；语料对 `(`/`[` 零正反例）⇒ 见 [`plan.md`](plan.md) Q18。
+**后缀第一步的完整依据**：语句位置且 lhs 是块形式时，**第一个后缀不许是 `(` / `[`**，只许 `.`；一旦吃下任何后缀，块形式身份就没了，后续一切恢复正常。这条是为了让 `while c {break}();` 读成 `while c {break}; ();` 而不是 `while c { break(); }`。**规范书只有 `statements.md:49` 的枚举**（"postfix field accesses or method calls may continue"，= `.` 那一支）撑着，"后缀之后身份消失"与"`(`/`[` 不行"两句书上都没写（`.g4:493/588-590` 只给 `dotSuffix`；语料对 `(`/`[` 零正反例）⇒ 见 [`plan.md`](plan.md) §3.2 Q18。
 
 ## 2.9.1 未写进规范的解析细则（2026-09-22 补，逐条转录自参考实现）
 
-**规范书里没有这条规则**：`loop-expr.md` 的语法块只有 `BreakExpression -> 'break' Expression?`，正文讲的是 break 的目标循环、不讲 `{`；`if-expr.md:9` 的 `Conditions` 例外**只**写了 unparenthesized StructExpression；`expressions.md:185` 的优先级表还把 `break`（带值）与 `return` 并列为「Consume the following expression」（按字面两者都贪婪）；`grammar.md:49-62` 的 Rule locations 表里也没有这一行。**默认它的是 `.g4`**——`Parser.g4:393-395` 的注释原文「Break operands in conditions: the first primary cannot be a bare block.」＋紧跟的那条 `conditionBreakExpression` 规则链（读法见下）。⇒ **已列为待问助教的 [`plan.md`](plan.md) §3.1 Q17；在答复前按 `.g4` + 语料实现**（语料 `parser/accept/break_ambiguity-*.rx` 是 `entry=expression` 的正例，与 `.g4` 同向）。两条由 `.g4` 读出，再用 **rust-analyzer 的 parser**（本语料期望树的来源，commit `971903d9`）与判分语料双向验证；第三条是随之而来的实现形状。
+**规范书里没有这条规则**：`loop-expr.md` 的语法块只有 `BreakExpression -> 'break' Expression?`，正文讲的是 break 的目标循环、不讲 `{`；`if-expr.md:9` 的 `Conditions` 例外**只**写了 unparenthesized StructExpression；`expressions.md:185` 的优先级表还把 `break`（带值）与 `return` 并列为「Consume the following expression」（按字面两者都贪婪）；`grammar.md:49-62` 的 Rule locations 表里也没有这一行。**默认它的是 `.g4`**——`Parser.g4:393-395` 的注释原文「Break operands in conditions: the first primary cannot be a bare block.」＋紧跟的那条 `conditionBreakExpression` 规则链（读法见下）。⇒ **已按 [`plan.md`](plan.md) §3.2 Q17 定案：按 `.g4` + 语料实现**（语料 `parser/accept/break_ambiguity-*.rx` 是 `entry=expression` 的正例，与 `.g4` 同向）。两条由 `.g4` 读出，再用 **rust-analyzer 的 parser**（本语料期望树的来源，commit `971903d9`）与判分语料双向验证；第三条是随之而来的实现形状。
 
 **`.g4` 怎么默认这条**（规范书对应处沉默）：条件边界的表达式走的是专用链 `condition*`，链底那个 primary 有两种写法，**普通条件两种都行、`break` 的操作数只能用窄的那种**：
 
 | 位置 | 规则 | 头一个 primary 可以是裸块吗 |
 |---|---|---|
 | 普通条件（含条件里的 `-x`、`&&x`、`(x)`） | `conditionPrimary:611` = `conditionPrimaryWithoutBareBlock \| blockExpression` | ✅ —— 规范书同向：`if-expr.md:20` 明说 `if { true } { … }` 是块值条件 |
-| **条件里 `break` 的操作数** | `conditionBreakPostfixExpression:489` = `conditionPrimaryWithoutBareBlock postfixSuffix*` | ❌ ⇒ 那个 `{` 只能归 `if`/`while` 当体块，这就是 `if break {}` —— **规范书沉默，见 [`plan.md`](plan.md) Q17** |
+| **条件里 `break` 的操作数** | `conditionBreakPostfixExpression:489` = `conditionPrimaryWithoutBareBlock postfixSuffix*` | ❌ ⇒ 那个 `{` 只能归 `if`/`while` 当体块，这就是 `if break {}` —— **规范书沉默，见 [`plan.md`](plan.md) §3.2 Q17** |
 | 语句 / 值位置 | `nonBlockPrimary:599` 里那一支 `BREAK expression?`（`:604`），而 `expression → … → primaryExpression:594 → expressionWithBlock:203 → blockExpression` | ✅ ⇒ `loop { break { 9 }; }` 吃 `{9}`（规范书 `expressions.md:185` 同向：「consume the following expression」） |
 
 两个方向都有正例逼着：
@@ -114,7 +114,7 @@ let nested: Vec<Vec<i32>>=Vec::<Vec<i32>>::new();
 > **但「继承 `conditionExpression`」不等于「不许裸块操作数」**：条件链自己的 `conditionPrimary:611` 就含 `blockExpression`（`if { true } { … }` 是块值条件，`if-expr.md` 正文明说）⇒ 按 `.g4`，`if return {} { }` 里那个 `{}` **照样是 `return` 的操作数**，与现行实现一致。（原文把它推断成"`{}` 要留给 `if` 当体块"，是错的。）
 > **真正剩下的差异只有细的一处**：`if return S{x:1} {}`——`.g4` 条件链里的 `pathInExpression`（`:620`）不带结构体后缀，不认它是结构体字面量；我们按 `VALUE` 解则会认。
 > 全语料零个 `return {`、零个 `return S{`（`grep -rnE "return *\{" tests/official/` 零命中）⇒ 判不了，也不影响判分。
-> **决定：保持现状**（`return` 的操作数一律 `VALUE`）——裸块那一半已经与 `.g4` 一致，剩下的差异无语料、不值得为它加一条特例。**已随 [`plan.md`](plan.md) Q17 一起问助教**。
+> **决定：保持现状**（`return` 的操作数一律 `VALUE`）——裸块那一半已经与 `.g4` 一致，剩下的差异无语料、不值得为它加一条特例。**Q17 已按语料定案，不再单列**。
 > **想完全贴 `.g4`**：`parse_return` 里把 `Restrictions::VALUE` 换成 `r.sub()`，一行——`sub()` 正好是「`VALUE` ＋ 继承 `forbid_structs`」。（不能换成 `r`：语句位置 `r` 带着 `prefer_stmt`，会让 `return {} + 1;` 里的操作数不爬升。）
 
 ## 2.10 方法段上的类型实参：订正记录

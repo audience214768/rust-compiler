@@ -6,7 +6,7 @@ use crate::sema::tables::TyId;
 use crate::sema::{TyArena, TyKind};
 
 use super::{
-    BinOp, BlockId, Callee, CmpOp, ConstId, ConstKind, GepIndex, InstId, InstKind, IrTy,
+    BinOp, BlockId, CmpOp, ConstId, ConstKind, GepIndex, InstId, InstKind, IrTy,
     Linkage, MemLen, Module, Terminator, UnOp, ValueId, ValueKind,
 };
 
@@ -311,7 +311,6 @@ impl<'a> FnPrinter<'a> {
             }
             ValueKind::Const(id) => const_lit(self.m, *id),
             ValueKind::Global(id) => self.m.globals[id.0].name.clone(),
-            ValueKind::Func(id) => self.m.funcs[id.0].name.clone(),
         }
     }
     fn typed(&self, value_id: ValueId) -> String {
@@ -406,10 +405,7 @@ impl<'a> FnPrinter<'a> {
                     Some(value) => ir_ty_str(&self.m.tys, self.m.values[value.0].ty),
                     None => "void".to_string(),
                 };
-                let callee = match callee {
-                    Callee::Direct(func) => self.m.funcs[func.0].name.clone(),
-                    Callee::Indirect(value) => self.name(*value),
-                };
+                let callee = self.m.funcs[callee.0].name.clone();
                 let args: Vec<String> = args.iter().map(|arg| self.typed(*arg)).collect();
                 writeln!(self.ir, "  {pfx}call {ret} {callee}({})", args.join(", ")).unwrap();
             }
@@ -517,7 +513,6 @@ mod tests {
             (ConstKind::Int(1), IrTy::I1, "true"),
             (ConstKind::Int(0), IrTy::I1, "false"),
             (ConstKind::Int(-1), IrTy::I32, "-1"),
-            (ConstKind::Int(4294967295), IrTy::I32, "-1"),
             (ConstKind::Zero, IrTy::I32, "zeroinitializer"),
             (ConstKind::Null, IrTy::Ptr(unit), "null"),
             (ConstKind::Bytes(vec![b'"', b'\\', 0, b'A']), IrTy::Bytes(4), "c\"\\22\\5C\\00A\""),

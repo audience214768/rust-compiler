@@ -14,13 +14,12 @@ BUILD = cargo build --quiet --locked && : > {runtime}
 SEMANTIC = target/debug/my-compiler --stage=semantic {source}
 
 # Required for IR tests: write RV32 LLVM IR to {output} (.ll).
-# ⚠ 中端还没写完（W5–W8）：lower 与 printer 都是骨架，这条现在必然产不出可用 `.ll`。
-#   `--emit-ll` 打到 stdout，重定向即可（`test.py` 用 shell 执行，重定向有效）。
+# `--emit-ll` 打到 stdout，重定向即可（`test.py` 用 shell 执行，重定向有效）。
 IR = target/debug/my-compiler --emit-ll {source} > {output}
 
 # Required for codegen/optimization tests: write RV32IM assembly to {output} (.s).
-# ⚠ 后端还没写（W9–W12）：`--stage=codegen` 现在只会退回 exit 1。
-CODEGEN = target/debug/my-compiler --stage=codegen {source}
+# 后端 M0 只发空 `.text`；契约要求 {output} 存在，故重定向到文件。
+CODEGEN = target/debug/my-compiler --stage=codegen {source} > {output}
 
 # Required alongside IR/CODEGEN: run the assembly with the BUILD runtime in REIMU.
 RUN = xmake run -P vendor/REIMU reimu --memory=256M --stack=1M \
