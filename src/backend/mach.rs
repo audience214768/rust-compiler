@@ -55,8 +55,8 @@ pub enum MOp {
     /// 隐式 def 是全部 caller-saved；实参由紧邻的 `Copy` 写进 `a0..a7`。
     Call { callee: String },
     Ret,
-    /// 伪指令：分配后同色省略，异色落地成 `addi`。
-    Copy { dst: Reg, src: Operand },
+    /// 伪指令：分配后同色省略，异色落地成 `addi`。立即数一律走 `Li`，`src` 恒为寄存器。
+    Copy { dst: Reg, src: Reg },
     /// 伪指令：发射时展开成 `lui` + `addi`。
     Li { dst: Reg, imm: i32 },
     /// 伪指令：发射时展开成 `%hi` / `%lo`。
@@ -212,9 +212,7 @@ impl MOp {
                 }
             }
             Copy { dst, src } => {
-                if let Operand::Reg(reg) = src {
-                    use_(*reg);
-                }
+                use_(*src);
                 def(*dst);
             }
             Li { dst, .. } | La { dst, .. } => def(*dst),
@@ -267,9 +265,7 @@ impl MOp {
             }
             Call { callee: _ } => {}
             Copy { dst, src } => {
-                if let Operand::Reg(reg) = src {
-                    f(RegRole::Use, reg);
-                }
+                f(RegRole::Use, src);
                 f(RegRole::Def, dst);
             }
             Li { dst, imm: _ } => f(RegRole::Def, dst),
@@ -306,8 +302,8 @@ mod tests {
     }
 
     #[test]
-    fn copy_reads_operand_then_defines_dst() {
-        let op = MOp::Copy { dst: Reg::V(VReg(1)), src: Operand::Reg(Reg::V(VReg(2))) };
+    fn copy_reads_source_then_defines_dst() {
+        let op = MOp::Copy { dst: Reg::V(VReg(1)), src: Reg::V(VReg(2)) };
         let (uses, defs) = uses_defs(&op);
         assert_eq!(uses, vec![Reg::V(VReg(2))]);
         assert_eq!(defs, vec![Reg::V(VReg(1))]);
@@ -365,11 +361,8 @@ mod tests {
         };
         assert_eq!(roles(&mut br), vec![(RegRole::Use, r(1)), (RegRole::Use, r(2))]);
 
-        let mut copy_reg = MOp::Copy { dst: r(1), src: Operand::Reg(r(2)) };
-        assert_eq!(roles(&mut copy_reg), vec![(RegRole::Use, r(2)), (RegRole::Def, r(1))]);
-
-        let mut copy_imm = MOp::Copy { dst: r(1), src: Operand::Imm(5) };
-        assert_eq!(roles(&mut copy_imm), vec![(RegRole::Def, r(1))]);
+        let mut copy = MOp::Copy { dst: r(1), src: r(2) };
+        assert_eq!(roles(&mut copy), vec![(RegRole::Use, r(2)), (RegRole::Def, r(1))]);
 
         let mut jalr = MOp::Jalr { rd: Some(r(1)), base: r(2), off: 0 };
         assert_eq!(roles(&mut jalr), vec![(RegRole::Use, r(2)), (RegRole::Def, r(1))]);
@@ -436,9 +429,8 @@ mod tests {
             ),
             (MOp::Call { callee: "f".into() }, vec![], caller_saved()),
             (MOp::Ret, vec![], vec![]),
-            (MOp::Copy { dst: r(0), src: Operand::Reg(r(1)) }, vec![], vec![]),
-            (MOp::Copy { dst: p(0), src: Operand::Reg(r(1)) }, vec![], vec![]),
-            (MOp::Copy { dst: r(0), src: Operand::Imm(1) }, vec![], vec![]),
+            (MOp::Copy { dst: r(0), src: r(1) }, vec![], vec![]),
+            (MOp::Copy { dst: p(0), src: r(1) }, vec![], vec![]),
             (MOp::Li { dst: r(0), imm: 1 }, vec![], vec![]),
             (MOp::La { dst: r(0), sym: "g".into() }, vec![], vec![]),
             (MOp::AddrOfSlot { dst: r(0), slot: VReg(1) }, vec![p(abi::SP.0)], vec![]),
@@ -488,12 +480,12 @@ mod tests {
             _ => unreachable!(),
         }
 
-        let mut copy = MOp::Copy { dst: Reg::V(VReg(0)), src: Operand::Reg(Reg::V(VReg(1))) };
+        let mut copy = MOp::Copy { dst: Reg::V(VReg(0)), src: Reg::V(VReg(1)) };
         copy.for_each_reg_mut(|_, reg| bump(reg));
         match copy {
             MOp::Copy { dst, src } => {
                 assert_eq!(dst, Reg::P(PReg(10)));
-                assert_eq!(src, Operand::Reg(Reg::P(PReg(11))));
+                assert_eq!(src, Reg::P(PReg(11)));
             }
             _ => unreachable!(),
         }

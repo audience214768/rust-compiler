@@ -896,7 +896,7 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 
 ### 8.2 IR → MIR 指令映射
 
-常量在 IR 里是 32 位比特：`ConstKind::Int(i32)` 直接放进 `Imm(i32)`；`Zero` / `Null` 是 0；`Bytes` 只出现在全局。`Operand::Imm` 只用于 `Copy.src` 与 `MPhi.incoming`；其余常数在发射前经 `operand_reg` 落地（`Imm(0)` 用 `x0`，其余 `Li`）。`AluRI.imm` 是有符号 12 位，移位立即数是 5 位。
+常量在 IR 里是 32 位比特：`ConstKind::Int(i32)` 直接放进 `Imm(i32)`；`Zero` / `Null` 是 0；`Bytes` 只出现在全局。`Operand::Imm` 只用于 `MPhi.incoming`；phi 消除时常量入值直接发 `Li`，其余常数在发射前经 `operand_reg` 落地（`Imm(0)` 用 `x0`，其余 `Li`）。`AluRI.imm` 是有符号 12 位，移位立即数是 5 位。
 
 **`Binary`**：
 
@@ -954,7 +954,7 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 | `Phi` | `MPhi`，`incoming` 的块号经 `block_index` 换算 |
 | `Br` | `Jump` |
 | `CondBr` | `CondBr`；条件可融合时见下，否则先落地 0/1 再 `CondBr Ne reg, zero` |
-| `Ret(Some(v))` | `Copy { dst: P(a0), src: Reg(v) }` + `Ret`；`v` 是常量时 `Copy` 的源是 `Imm` |
+| `Ret(Some(v))` | `Copy { dst: P(a0), src: Reg(v) }` + `Ret`；`v` 是常量时发 `Li { dst: P(a0), imm }` |
 | `Ret(None)` | `Ret` |
 | `Unreachable` | `Unreachable` |
 | `Call { callee: Direct(f), args }` | 前 8 个 `Copy` 到 `a0..a7`；其余 `StoreOutgoingArg`；`Call { callee: name }`；有返回值时 `Copy result, P(a0)` |
@@ -1067,7 +1067,7 @@ out
 |---|---|
 | `Li { imm }` | 12 位内：`addi rd, zero, imm`；否则 `lui rd, hi` + `addi rd, rd, lo` |
 | `La { sym }` | `lui rd, %hi(sym)` + `addi rd, rd, %lo(sym)` |
-| `Copy { dst, src }` | 同色：省略；异色：`addi dst, src, 0`；`src` 是 `Imm`：按 `Li` |
+| `Copy { dst, src }` | 同色：省略；异色：`addi dst, src, 0` |
 | `AddrOfSlot { slot }` | `off = frame.alloca[slot].offset`；12 位内 `addi rd, sp, off`；否则 `li t6, off` + `add t6, sp, t6` + `addi rd, t6, 0` |
 | `LoadIncomingArg { index }` | `off = frame.size + 4 * index`；12 位内 `lw dst, off(sp)`；否则先算地址再 `lw dst, 0(tmp)` |
 | `StoreOutgoingArg { index }` | `sw src, 4 * index(sp)`；超范围先 `li t6, off` + `add t6, sp, t6` 再 `sw src, 0(t6)` |

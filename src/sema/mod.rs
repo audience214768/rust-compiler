@@ -232,6 +232,10 @@ impl TyArena {
         &self.structs[s.0]
     }
 
+    pub fn id_of(&self, kind: TyKind) -> TyId {
+        self.interner[&kind]
+    }
+
     pub fn kind_of(&self, ty: TyId) -> TyKind {
         self.kinds[ty.0]
     }
@@ -1736,7 +1740,11 @@ impl<'a> Sema<'a> {
             ExprKind::If { cond, then_branch, else_branch } => {
                 self.check_cond(*cond)?;
                 let cond_d = self.tables.exprs[cond.0].diverges;
-                let then_ty = self.check_expr(*then_branch, expected)?;
+                let then_expected = match else_branch {
+                    None => Some(self.tys.intern(TyKind::Unit)),
+                    Some(_) => expected,
+                };
+                let then_ty = self.check_expr(*then_branch, then_expected)?;
                 let then_d = self.tables.exprs[then_branch.0].diverges;
                 self.tables.exprs[expr_id.0].cat = Some(Category::Value);
                 match else_branch {

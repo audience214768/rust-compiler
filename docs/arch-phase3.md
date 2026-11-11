@@ -147,7 +147,7 @@
 
 **结论**：c。a 会让 `mach.rs` 依赖 IR 的 `ValueId`，且 `MBlock` 拿不到 `MFunction::alloc_vreg`，放不进 12 位的常量无法 `Li`；同时 `&mut out.blocks[b]` 与 `&mut out` 的借用会打架。b 能工作，但单测必须构造 `Module`，而 `Module` / `TyArena` 的构造器是 `ir` 私有的；把编码逻辑做成自由函数后，测试只需一个裸 `MFunction`。M2 的规则表也正好把 `emit_alu` 当作规则动作调用，签名不用改。
 
-**代价**：每个使用点要自己选对 `operand`（`Copy.src` / `MPhi.incoming`）还是 `reg_of`（需要 `Reg` 字段的 `Store` / `CondBr` / `Cmp`）；非标量常量（`Aggregate` / `Bytes`）在 `operand` 里是 `unreachable!`，必须由使用点先落地。`MOp::AluRI` 的契约同时收紧：`Sub` 不进入 `AluRI`，选择器先归一成 `Add` + `wrapping_neg()`。
+**代价**：每个使用点要自己选对 `operand`（`MPhi.incoming`）还是 `reg_of`（需要 `Reg` 字段的 `Store` / `CondBr` / `Cmp`）；非标量常量（`Aggregate` / `Bytes`）在 `operand` 里是 `unreachable!`，必须由使用点先落地。`MOp::AluRI` 的契约同时收紧：`Sub` 不进入 `AluRI`，选择器先归一成 `Add` + `wrapping_neg()`。
 
 **便宜的回头路**：M2 若把 `operand` 改成走 `materialize(v)`，只改 `Selector::operand` 一处；`emit_alu` 及其单测不受影响。
 
@@ -158,7 +158,7 @@
 **候选**：
 
 - a. 在 lowering / IR pass 里消 phi：IR 不再是 SSA，后续优化与 verifier 都要改；复制得插进 IR，还要处理 SSA 重命名。
-- b. **在选择之后、分配之前，于 MIR 上消（选定）**：IR 保持 SSA；`MPhi` 的 incoming 可能已经是折叠后的 `Operand::Imm`；复制是 `Copy` 伪指令，分配阶段能 coalesce。
+- b. **在选择之后、分配之前，于 MIR 上消（选定）**：IR 保持 SSA；`MPhi` 的 incoming 可能已经是折叠后的 `Operand::Imm`（这类入值直接发 `Li`，排在寄存器复制之后）；寄存器源的复制是 `Copy` 伪指令，分配阶段能 coalesce。
 
 **结论**：b。代价是 MIR 多一个 `MPhi` 节点、`phi` pass 多一趟；换来的是 IR 不被后端污染。
 
@@ -182,7 +182,7 @@
 
 **结论**：b。它产生的 `Copy` 最少，分配阶段更容易 coalesce；算法本身就是课程要学的并行复制消解。
 
-**代价**：就绪条件写错会出现"先覆盖源"的经典 bug；必须有单测钉住 `{a<-b, b<-5}` 与 swap 环。
+**代价**：就绪条件写错会出现"先覆盖源"的经典 bug；必须有单测钉住 `{a<-b, b<-5}` 与 swap 环（`b<-5` 是 `Li`，排在 `a<-b` 之后）。
 
 **便宜的回头路**：a 是永远正确的 fallback；若 b 在某个边角出错，可临时切到 a 保交付，再修 b。
 

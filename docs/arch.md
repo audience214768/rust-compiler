@@ -1770,7 +1770,7 @@ MPhi      { dst: VReg, incoming: Vec<(MBlockId, Operand)> }
 
 - **`MBlockId`**：`MFunction.blocks` 里的下标，**不是** IR 的 `BlockId`；选择阶段用一张 `HashMap<BlockId, MBlockId>` 换算。所有 id 都是 `usize`，与 IR 的 arena id 一致。
 - **`VReg`**：虚拟寄存器。**`VReg(v.0)` 的名字就是 IR 的 `ValueId`**（`v.0 < module.values.len()`）；选择阶段新造的临时值从 `next_vreg` 起编号。调试时能把 MIR 直接对回 IR，不需要额外的 `HashMap<ValueId, VReg>`。
-- **`PReg`**：物理寄存器 `x0..x31`；`Reg::V` 是分配器要决定去向的虚拟寄存器，`Reg::P` 是物理寄存器。分配前 `Reg::P` 只出现在 ABI 规定的位置（入口形参、返回值、`sp`、`zero`、调用 clobber），分配后所有 `Reg::V` 被替换成 `Reg::P`。`Operand` 只在 phi incoming 与 `Copy` 的源里出现，表示“寄存器或立即数”。
+- **`PReg`**：物理寄存器 `x0..x31`；`Reg::V` 是分配器要决定去向的虚拟寄存器，`Reg::P` 是物理寄存器。分配前 `Reg::P` 只出现在 ABI 规定的位置（入口形参、返回值、`sp`、`zero`、调用 clobber），分配后所有 `Reg::V` 被替换成 `Reg::P`。`Operand` 只在 `MPhi.incoming` 里出现，表示“寄存器或立即数”。
 - **`Frame`**：`outgoing` 是栈实参区的字节数；`alloca` 把每个 `alloca` 结果值映到固定槽；`spill` 把溢出 vreg 映到槽；`callee_saved` 是实际用到的 s 寄存器；`save_ra` 表示是否保存返回地址；`size` 是最终帧大小（16 对齐）。
   `alloca` 与 `spill` 不是同一件事：`alloca` 是程序里 `Alloca` 指令要的那块内存，其结果是**地址**（地址值本身也可能被 spill）；`spill` 是分配器给一个**值**找的存放处。同一个 vreg 两者可以同时有——它指向的槽，和存放它自己的槽。
 - **`StackSlot`**：`offset`（相对 `sp`）、`size`、`align`，三者都是字节数。
@@ -1867,7 +1867,7 @@ MPhi      { dst: VReg, incoming: Vec<(MBlockId, Operand)> }
 
 **常量解析与 ALU 发射分两层。** `Selector` 持有 `&Module`，把 IR 值解析成 `Operand`：`const_i32` 只读常量池（`Int` / `Zero` / `Null`），`operand` 给出 `Imm` 或 `Reg::V(VReg(v.0))`，`reg_of` 把放不进指令字段的常量落成 `Li` 临时寄存器。自由函数 `emit_alu(out, block, op, dst, lhs, rhs)` 只收已解析的 `Operand` 与 `&mut MFunction`，按上表做交换律归一、`Sub` 取负和立即数范围检查。所有计算点（`Binary`、`Cmp`、`Unary`）都只调这两层，不各自 match `ValueKind`。
 
-常量在 IR 里已是 32 位比特：`ConstKind::Int` 是 `i32`；`Zero` / `Null` 取值 0；`Bytes` 只出现在全局。`Operand::Imm` 只出现在 `Copy.src` 与 `MPhi.incoming`；ALU 的立即数走 `AluRI.imm`，越界的常量先落地成寄存器。
+常量在 IR 里已是 32 位比特：`ConstKind::Int` 是 `i32`；`Zero` / `Null` 取值 0；`Bytes` 只出现在全局。`Operand::Imm` 只出现在 `MPhi.incoming`；phi 消除时常量入值直接发 `Li`。ALU 的立即数走 `AluRI.imm`，越界的常量先落地成寄存器。
 
 **`CondBr` 的 cmp 融合**：条件 `Cmp` 的 `use_count == 1` 且未被迫落地时，直接发一条 `CondBr`，谓词映射为 `Eq→beq`、`Ne→bne`、`Slt/Ult→blt/bltu`、`Sge/Uge→bge/bgeu`；`Sgt/Ugt` 交换操作数后用 `Slt/Ult`，`Sle/Ule` 交换操作数后用 `Sge/Uge`。分支指令没有立即数形式：常数 0 用 `P(zero)`，其它常数先 `Li` 到临时；条件不是可融合的 `Cmp` 时，落地成 0/1 再发 `bne reg, zero`。
 

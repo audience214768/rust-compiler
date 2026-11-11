@@ -3,11 +3,13 @@
 use std::collections::HashMap;
 
 use super::abi::{ARG_REGS, ZERO};
-use super::mach::{AluOp, MBlock, MBlockId, MFunction, MOp, Operand, Reg, StackSlot, VReg};
-use crate::backend::emit;
+use super::mach::{AluOp, LoadOp, MBlock, MBlockId, MFunction, MOp, Operand, Reg, StackSlot, VReg};
 use crate::ir::{
-    BinOp, BlockId, ConstKind, FuncId, Function, InstKind, Module, Terminator, ValueId, ValueKind, CmpOp
+    BinOp, BlockId, CmpOp, ConstKind, FuncId, Function, GepIndex, InstKind, Module, Terminator,
+    ValueId, ValueKind, MemLen
 };
+
+use crate::sema::TyKind;
 
 /// 每函数一个实例：预处理表 + 选择状态。各表的建法见 `spec-mapping.md` §8.1。
 struct Selector<'a> {
@@ -37,7 +39,6 @@ pub fn function(module: &Module, func_id: FuncId) -> MFunction {
     Selector::new(module, func_id).select()
 }
 
-
 fn round_up(x: u32, a: u32) -> u32 {
     (x + a - 1) / a * a
 }
@@ -45,7 +46,11 @@ fn round_up(x: u32, a: u32) -> u32 {
 pub fn successors(t: &Terminator) -> Vec<BlockId> {
     match t {
         Terminator::Br(b) => vec![*b],
-        Terminator::CondBr { then_branch, else_branch, .. } => vec![*then_branch, *else_branch],
+        Terminator::CondBr {
+            then_branch,
+            else_branch,
+            ..
+        } => vec![*then_branch, *else_branch],
         Terminator::Ret(_) | Terminator::Unreachable => Vec::new(),
     }
 }
@@ -84,7 +89,14 @@ fn operand_reg(out: &mut MFunction, block: MBlockId, operand: Operand) -> Reg {
     }
 }
 
-fn emit_alu(out: &mut MFunction, mblock_id: MBlockId, op: AluOp, dst: Reg, lhs: Operand, rhs: Operand) {
+fn emit_alu(
+    out: &mut MFunction,
+    mblock_id: MBlockId,
+    op: AluOp,
+    dst: Reg,
+    lhs: Operand,
+    rhs: Operand,
+) {
     let commutative = matches!(
         op,
         AluOp::Add | AluOp::And | AluOp::Or | AluOp::Xor | AluOp::Mul
@@ -119,7 +131,11 @@ fn emit_alu(out: &mut MFunction, mblock_id: MBlockId, op: AluOp, dst: Reg, lhs: 
                 }
                 AluOp::Sub => {
                     let neg = imm.wrapping_neg();
-                    if fits_imm12(neg) { Some((AluOp::Add, neg)) } else { None }
+                    if fits_imm12(neg) {
+                        Some((AluOp::Add, neg))
+                    } else {
+                        None
+                    }
                 }
                 AluOp::Sll | AluOp::Srl | AluOp::Sra if (0..=31).contains(&imm) => Some((op, imm)),
                 _ => None,
@@ -133,7 +149,12 @@ fn emit_alu(out: &mut MFunction, mblock_id: MBlockId, op: AluOp, dst: Reg, lhs: 
                 }),
                 None => {
                     let rs2 = operand_reg(out, mblock_id, Operand::Imm(imm));
-                    out.blocks[mblock_id.0].emit(MOp::AluRR { op, rd: dst, rs1, rs2 });
+                    out.blocks[mblock_id.0].emit(MOp::AluRR {
+                        op,
+                        rd: dst,
+                        rs1,
+                        rs2,
+                    });
                 }
             }
         }
@@ -155,7 +176,11 @@ impl<'a> Selector<'a> {
             outside: vec![false; n],
             outgoing: 0,
             out: MFunction {
-                name: func.name.strip_prefix('@').unwrap_or(&func.name).to_string(),
+                name: func
+                    .name
+                    .strip_prefix('@')
+                    .unwrap_or(&func.name)
+                    .to_string(),
                 blocks: Vec::new(),
                 params: Vec::new(),
                 next_vreg: n,
@@ -242,166 +267,212 @@ impl<'a> Selector<'a> {
                     self.use_value(ir_block, *rhs);
                     let lhs = self.operand(*lhs);
                     let rhs = self.operand(*rhs);
-                    let result = module.insts[inst_id.0].result.expect("binary 有结果");
+                    let result = Reg::V(VReg(
+                        module.insts[inst_id.0].result.expect("binary 有结果").0,
+                    ));
                     match op {
                         CmpOp::Eq => {
+                            emit_alu(&mut self.out, mblock_id, AluOp::Xor, result, lhs, rhs);
                             emit_alu(
-                                &mut self.out, 
-                                mblock_id, 
-                                AluOp::Xor, 
-                                Reg::V(VReg(result.0)), 
-                                lhs, 
-                                rhs
-                            );
-                            emit_alu(
-                                &mut self.out, 
-                                mblock_id, 
-                                AluOp::Sltu, 
-                                Reg::V(VReg(result.0)), 
-                                Operand::Reg(Reg::V(VReg(result.0))), 
-                                Operand::Imm(1)
+                                &mut self.out,
+                                mblock_id,
+                                AluOp::Sltu,
+                                result,
+                                Operand::Reg(result),
+                                Operand::Imm(1),
                             );
                         }
                         CmpOp::Ne => {
+                            emit_alu(&mut self.out, mblock_id, AluOp::Xor, result, lhs, rhs);
                             emit_alu(
-                                &mut self.out, 
-                                mblock_id, 
-                                AluOp::Xor, 
-                                Reg::V(VReg(result.0)), 
-                                lhs, 
-                                rhs
-                            );
-                            emit_alu(
-                                &mut self.out, 
-                                mblock_id, 
-                                AluOp::Sltu, 
-                                Reg::V(VReg(result.0)), 
-                                Operand::Reg(Reg::P(ZERO)), 
-                                Operand::Reg(Reg::V(VReg(result.0)))
+                                &mut self.out,
+                                mblock_id,
+                                AluOp::Sltu,
+                                result,
+                                Operand::Reg(Reg::P(ZERO)),
+                                Operand::Reg(result),
                             );
                         }
                         CmpOp::Sge => {
-                            emit_alu(
-                                &mut self.out, 
-                                mblock_id, 
-                                AluOp::Slt, 
-                                Reg::V(VReg(result.0)), 
-                                lhs, 
-                                rhs
-                            );
-                            emit_alu(
-                                &mut self.out, 
-                                mblock_id, 
-                                AluOp::Xor, 
-                                Reg::V(VReg(result.0)), 
-                                Operand::Reg(Reg::P(ZERO)), 
-                                Operand::Reg(Reg::V(VReg(result.0)))
-                            );
+                            emit_alu(&mut self.out, mblock_id, AluOp::Slt, result, lhs, rhs);
+                            self.out.blocks[block_id].emit(MOp::AluRI {
+                                op: AluOp::Xor,
+                                rd: result,
+                                rs1: result,
+                                imm: 1,
+                            });
                         }
                         CmpOp::Sgt => {
-                            emit_alu(
-                                &mut self.out, 
-                                mblock_id, 
-                                AluOp::Slt, 
-                                Reg::V(VReg(result.0)), 
-                                rhs, 
-                                lhs
-                            );
+                            emit_alu(&mut self.out, mblock_id, AluOp::Slt, result, rhs, lhs);
                         }
                         CmpOp::Sle => {
-                            emit_alu(
-                                &mut self.out, 
-                                mblock_id, 
-                                AluOp::Slt, 
-                                Reg::V(VReg(result.0)), 
-                                rhs, 
-                                lhs
-                            );
-                            emit_alu(
-                                &mut self.out, 
-                                mblock_id, 
-                                AluOp::Xor, 
-                                Reg::V(VReg(result.0)), 
-                                Operand::Reg(Reg::V(VReg(result.0))), 
-                                Operand::Reg(Reg::V(VReg(result.0)))
-                            );
+                            emit_alu(&mut self.out, mblock_id, AluOp::Slt, result, rhs, lhs);
+                            self.out.blocks[block_id].emit(MOp::AluRI {
+                                op: AluOp::Xor,
+                                rd: result,
+                                rs1: result,
+                                imm: 1,
+                            });
                         }
                         CmpOp::Slt => {
-                            emit_alu(
-                                &mut self.out, 
-                                mblock_id, 
-                                AluOp::Slt, 
-                                Reg::V(VReg(result.0)), 
-                                lhs, 
-                                rhs
-                            );
+                            emit_alu(&mut self.out, mblock_id, AluOp::Slt, result, lhs, rhs);
                         }
                         CmpOp::Uge => {
-                            emit_alu(
-                                &mut self.out, 
-                                mblock_id, 
-                                AluOp::Sltu, 
-                                Reg::V(VReg(result.0)), 
-                                lhs, 
-                                rhs
-                            );
-                            emit_alu(
-                                &mut self.out, 
-                                mblock_id, 
-                                AluOp::Xor, 
-                                Reg::V(VReg(result.0)), 
-                                Operand::Reg(Reg::P(ZERO)), 
-                                Operand::Reg(Reg::V(VReg(result.0)))
-                            );
+                            emit_alu(&mut self.out, mblock_id, AluOp::Sltu, result, lhs, rhs);
+                            self.out.blocks[block_id].emit(MOp::AluRI {
+                                op: AluOp::Xor,
+                                rd: result,
+                                rs1: result,
+                                imm: 1,
+                            });
                         }
                         CmpOp::Ugt => {
-                            emit_alu(
-                                &mut self.out, 
-                                mblock_id, 
-                                AluOp::Sltu, 
-                                Reg::V(VReg(result.0)), 
-                                rhs, 
-                                lhs
-                            );
+                            emit_alu(&mut self.out, mblock_id, AluOp::Sltu, result, rhs, lhs);
                         }
                         CmpOp::Ule => {
-                            emit_alu(
-                                &mut self.out, 
-                                mblock_id, 
-                                AluOp::Sltu, 
-                                Reg::V(VReg(result.0)), 
-                                rhs, 
-                                lhs
-                            );
-                            emit_alu(
-                                &mut self.out, 
-                                mblock_id, 
-                                AluOp::Xor, 
-                                Reg::V(VReg(result.0)), 
-                                Operand::Reg(Reg::V(VReg(result.0))), 
-                                Operand::Reg(Reg::V(VReg(result.0)))
-                            );
+                            emit_alu(&mut self.out, mblock_id, AluOp::Sltu, result, rhs, lhs);
+                            self.out.blocks[block_id].emit(MOp::AluRI {
+                                op: AluOp::Xor,
+                                rd: result,
+                                rs1: result,
+                                imm: 1,
+                            });
                         }
                         CmpOp::Ult => {
-                            emit_alu(
-                                &mut self.out, 
-                                mblock_id, 
-                                AluOp::Sltu, 
-                                Reg::V(VReg(result.0)), 
-                                lhs, 
-                                rhs
-                            );
+                            emit_alu(&mut self.out, mblock_id, AluOp::Sltu, result, lhs, rhs);
                         }
                     }
                 }
                 InstKind::Call { callee, args } => {
+                    for i in 0..args.len() {
+                        self.use_value(ir_block, args[i]);
+                        if i < 8 {
+                            self.out.blocks[block_id].emit(MOp::Copy {
+                                dst: Reg::P(ARG_REGS[i]),
+                                src: Reg::V(VReg(args[i].0)),
+                            });
+                        } else {
+                            self.out.blocks[block_id].emit(MOp::StoreOutgoingArg {
+                                src: Reg::V(VReg(args[i].0)),
+                                index: i - 8,
+                            });
+                        }
+                    }
                     let name = &self.module.funcs[callee.0].name;
                     self.out.blocks[mblock_id.0].emit(MOp::Call {
                         callee: name.strip_prefix('@').unwrap_or(name).to_string(),
                     });
                 }
+                InstKind::Gep {
+                    pointee,
+                    base,
+                    steps,
+                } => {
+                    self.use_value(ir_block, *base);
+                    let mut cur = *pointee;
+                    let result = Reg::V(VReg(module.insts[inst_id.0].result.unwrap().0));
+                    if let Some(imm) = self.const_i32(*base) {
+                        self.out.blocks[block_id].emit(MOp::Li { dst: result, imm });
+                    } else {
+                        self.out.blocks[block_id].emit(MOp::Copy {
+                            dst: result,
+                            src: Reg::V(VReg(base.0)),
+                        });
+                    }
+                    for step in steps.iter() {
+                        match step {
+                            GepIndex::Const(imm) => {
+                                self.out.blocks[block_id].emit(MOp::AluRI {
+                                    op: AluOp::Add,
+                                    rd: result,
+                                    rs1: result,
+                                    imm: imm * module.tys.size_of(cur) as i32,
+                                });
+                            }
+                            GepIndex::Value(value_id) => {
+                                let tmp = self.out.alloc_vreg();
+                                self.out.blocks[block_id].emit(MOp::AluRI {
+                                    op: AluOp::Mul,
+                                    rd: Reg::V(tmp),
+                                    rs1: Reg::V(VReg(value_id.0)),
+                                    imm: module.tys.size_of(cur) as i32,
+                                })
+                            }
+                        }
+                        match module.tys.kind_of(cur) {
+                            TyKind::Array { elem, .. } => {
+                                cur = elem;
+                            }
+                            TyKind::Struct(struct_id) => {
+                                let struct_def = module.tys.struct_def(struct_id);
+                                if let GepIndex::Const(imm) = step {
+                                    cur = struct_def.fields[*imm as usize].1;
+                                } else {
+                                    unreachable!("struct should be index by const")
+                                }
+                            }
+                            TyKind::Vec(inner) => {
+                                if let GepIndex::Const(imm) = step {
+                                    let usize_ty = module.tys.id_of(TyKind::Usize);
+                                    match imm {
+                                        0 => {
+                                            cur = inner;
+                                        }
+                                        1 | 2 => {
+                                            cur = usize_ty;
+                                        }
+                                        _ => {
+                                            unreachable!("vec only have 3 field")
+                                        }
+                                    }
+                                } else {
+                                    unreachable!("vec should index by const")
+                                }
+                            }
+                            _ => {
+                                // must be the final step
+                            }
+                        }
+                    }
+                }
+                InstKind::Load(value_id) => {
+                    self.use_value(ir_block, *value_id);
+                    self.out.blocks[block_id].emit(MOp::Load {
+                        kind: LoadOp::Word,
+                        rd: Reg::V(VReg(module.insts[inst_id.0].result.unwrap().0)),
+                        base: Reg::V(VReg(value_id.0)),
+                        off: 0,
+                    });
+                }
+                InstKind::Memcpy { dst, src, len } => {
+                    self.use_value(ir_block, *dst);
+                    self.use_value(ir_block, *src);
+                    let len = match len {
+                        MemLen::Const(n) => Operand::Imm(*n as i32),
+                        MemLen::Value(v) => {
+                            self.use_value(ir_block, *v);
+                            self.operand(*v)
+                        }
+                    };
+                    let args = [self.operand(*dst), self.operand(*src), len];
+                    for (i, arg) in args.into_iter().enumerate() {
+                        let rd = Reg::P(ARG_REGS[i]);
+                        match arg {
+                            Operand::Reg(src) => {
+                                self.out.blocks[mblock_id.0].emit(MOp::Copy { dst: rd, src })
+                            }
+                            Operand::Imm(imm) => {
+                                self.out.blocks[mblock_id.0].emit(MOp::Li { dst: rd, imm })
+                            }
+                        }
+                    }
+                    self.out.blocks[mblock_id.0].emit(MOp::Call {
+                        callee: "memcpy".to_string(),
+                    });
+                    self.out.has_calls = true;
+                }
                 InstKind::Nop => {}
-                _ => todo!("M1: 其余 InstKind"),
+                _ => todo!()
             }
         }
     }
@@ -411,7 +482,8 @@ impl<'a> Selector<'a> {
         let module = self.module;
 
         for block_id in &func.blocks {
-            self.block_index.insert(*block_id, MBlockId(self.out.blocks.len()));
+            self.block_index
+                .insert(*block_id, MBlockId(self.out.blocks.len()));
             self.out.blocks.push(MBlock::new());
         }
         for block_id in &func.blocks {
@@ -429,7 +501,7 @@ impl<'a> Selector<'a> {
             if i < 8 {
                 self.out.blocks[entry.0].emit(MOp::Copy {
                     dst,
-                    src: Operand::Reg(Reg::P(ARG_REGS[i])),
+                    src: Reg::P(ARG_REGS[i]),
                 });
             } else {
                 self.out.blocks[entry.0].emit(MOp::LoadIncomingArg { dst, index: i - 8 });
@@ -528,7 +600,14 @@ mod tests {
         let mut f = mfunc(10);
         alu(&mut f, AluOp::Add, Operand::Imm(5), Operand::Imm(10));
         match f.blocks[0].insts.as_slice() {
-            [MOp::Li { imm: li, .. }, MOp::AluRI { op: AluOp::Add, imm: 10, .. }] => {
+            [
+                MOp::Li { imm: li, .. },
+                MOp::AluRI {
+                    op: AluOp::Add,
+                    imm: 10,
+                    ..
+                },
+            ] => {
                 assert_eq!(*li, 5);
             }
             other => panic!("expected Li + AluRI, got {other:?}"),
@@ -591,7 +670,13 @@ mod tests {
         let mut f = mfunc(10);
         alu(&mut f, AluOp::Mul, reg(), Operand::Imm(0));
         match f.blocks[0].insts.as_slice() {
-            [MOp::AluRR { op: AluOp::Mul, rs2: Reg::P(abi::ZERO), .. }] => {}
+            [
+                MOp::AluRR {
+                    op: AluOp::Mul,
+                    rs2: Reg::P(abi::ZERO),
+                    ..
+                },
+            ] => {}
             other => panic!("expected AluRR with zero, got {other:?}"),
         }
         assert_eq!(f.next_vreg, 10);
