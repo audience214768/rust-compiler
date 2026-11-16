@@ -524,7 +524,7 @@ fn build_push(helpers: &mut Helpers, module: &mut Module, job: Job) {
         IrTy::I1,
         job.span,
     );
-    let bump = builder.emit_value(module, InstKind::Zext { val: cap_empty }, IrTy::I32, job.span);
+    let bump = builder.emit_value(module, InstKind::Zext { value: cap_empty }, IrTy::I32, job.span);
     let new_cap = builder.emit_value(
         module,
         InstKind::Binary { lhs: doubled, rhs: bump, op: BinOp::Add },

@@ -35,6 +35,8 @@ GNU 风格 RISC-V 汇编（RV32IM / ILP32）
 Clang 集成汇编器与钉版 REIMU 都必须接受
 ```
 
+上图按阶段职责编号；实际后端路径是 **① → ② → ③ → ⑤ → ④**，中端优化在指令选择之前运行（可用 `--no-opt` 跳过）。`--emit-ll` 在 ③ 后输出，带 `--opt` 时先经过 ⑤。
+
 四条定型的选择：
 
 - **中端走 LLVM IR**（课程硬要求）：内存里直接建"LLVM 的形状"，再写一个 `.ll` 文本打印器。
@@ -961,7 +963,7 @@ pub enum IntPred {                    // 10 个：LLVM 整数比较谓词，一�
 
 **helper 那一家族凭什么不撞**：helper 名固定是 `__rx` / `__h` / kind / mangle 至少四段，而用户自由函数是 `__rx.f`（两段）、用户方法是 `__rx.Point.sum`（三段、第二段是 struct 名）；`__h` 只会与"名叫 `__h` 的 struct 的方法"在第三段前重合（`__rx.__h.clone`），但 helper 的 kind 后面**还有一段 mangle**，所以仍不同名。mangle 里的 `.` 只是分隔符：用户标识符不含 `.` ⇒ `Vec.Box.i32` 不会被解释成用户类型名。规则：标量用类型名（`i32` / `bool` / `unit` …），引用 `RefMut.<T>` / `Ref.<T>`，容器 `Box.<T>` / `Vec.<T>` / `Arr.<T>.<N>`，struct 用源码名。
 
-**进汇编时**：后端直接用 IR 里的 `String` 当标签，**只把 `@` / `%` 剥掉**；`Private` 的全局打成 `.L` 开头的本地标签（`@.str0` → `.L.str0`）。两条实测约束：`.` 与 `$` 在 LLVM 标识符与 RISC-V 汇编符号里都合法（`__rx.Point.sum` 组装出的符号名原样）；而 `.L` 之外的**点开头标签会进符号表**（`.str2` 成为真符号、`.L.str2` 不进）⇒ 私有全局必须落在 `.L` 前缀里，才与 `private` 的语义一致。
+**进汇编时**：函数与全局沿用 IR 符号的裸名，去掉前导 `@`；`.` 与 `$` 可以保留。全局定义和 `La` 引用共用 `abi::sym` 的拼写（`@.fmt_int` → `.fmt_int`）。仅 `External` 全局输出 `.globl`，`Internal` / `Private` 保持文件局部；MIR 块标签另用 `.L` 前缀。
 
 #### 2.2.4 printer：Module → .ll
 
@@ -1029,7 +1031,7 @@ LLVM 的位点规则：每条指令只有**第一个**操作数位置带类型�
 | `Unary { op: Not, value }` | `%r = xor <values[value].ty> <name(value)>, <true（i1）/ -1（i32）>` |
 | `Cmp { lhs, rhs, op }` | `%r = icmp <cmp_op_str(op)> <typed(lhs)>, <name(rhs)>` |
 | `Zext { val }` | `%r = zext <typed(val)> to <ir_ty_str(values[r].ty)>` |
-| `Call { callee, args }` | `[%r = ]call <ret> <callee>(<typed(arg)>, ...)`；`ret` 取 `values[r].ty`，无结果写 `void`；`Direct(fid)` 打 `funcs[fid].name`，`Indirect(v)` 打 `%<names[v]>` |
+| `Call { callee, args }` | `[%r = ]call <ret> <callee>(<typed(arg)>, ...)`；`ret` 取 `values[r].ty`，无结果写 `void`；`callee: FuncId` 打 `funcs[callee].name` |
 | `Memcpy { dst, src, len }` | `call void @memcpy(ptr <name(dst)>, ptr <name(src)>, i32 <len>)`；`MemLen::Const(n)` 打 `n`，`Value(v)` 打 `%<names[v]>` |
 | `Phi { incomings }` | `%r = phi <values[r].ty> [ <name(v)>, %<label(bb)> ], ...` |
 
@@ -1736,6 +1738,8 @@ entry:
 
 后端吃阶段二的 `Module`（SSA），吐 GNU 风格 RV32IM 汇编。它**不经过 `.ll` 文本**：`printer` 与 `backend` 是 `Module` 的两个平级消费者（§0.1）。本阶段只要求正确，不做指令调度，也不看周期数。
 
+**实现状态**：已接入急切选择、phi 消除、栈槽基线分配、定帧、指令发射及只读格式串。源码经自写后端到 REIMU 的闭环已通过官方 60 个 CodeGen 用例／115 组 io；后续优化安排见 [`plan.md`](plan.md) §0。
+
 ### 3.1 内部架构
 
 ```
@@ -1748,11 +1752,11 @@ Module ──► select ──► MFunction ──► phi ──► regalloc ─
 | 文件 | 职责 | 输入 → 输出 |
 |---|---|---|
 | `mod.rs` | 编排流水线 | `&Module` → `String` |
-| `mach.rs` | MIR 类型、`MOp::for_each_use_def` / `for_each_reg_mut` | 被所有后端模块共用 |
+| `mach.rs` | MIR 类型、`MOp` / `MTerm` 的寄存器访问接口 | 被所有后端模块共用 |
 | `select.rs` | IR → MIR：指令选择、地址折叠、调用 / 终结指令下降 | `&Module` + `FuncId` → `MFunction` |
 | `phi.rs` | 临界边拆分 + 并行复制，清空 `MPhi` | `&mut MFunction` |
-| `regalloc.rs` | 栈槽基线（M1）；M4 换成图着色 + spill | `&mut MFunction`，填 `Frame` |
-| `frame.rs` | 最终帧大小、`callee_saved`、`save_ra` | `&mut MFunction` |
+| `regalloc.rs` | 栈槽基线（M1）；M4 换成图着色 + spill；记录实际使用的 s 寄存器 | `&mut MFunction`，填 `Frame.spill` / `callee_saved` |
+| `frame.rs` | 汇总槽位边界、确定最终帧大小 | `&mut MFunction` |
 | `emit.rs` | 汇编文本、伪指令展开、分支松弛、数据段 | `&Module` + `&[MFunction]` → `String` |
 | `abi.rs` | 物理寄存器名与调用约定常量 | 常量表 |
 
@@ -1764,16 +1768,18 @@ Module ──► select ──► MFunction ──► phi ──► regalloc ─
 
 ```rust
 MFunction { name, blocks: Vec<MBlock>, params: Vec<VReg>, next_vreg, frame, has_calls }
-MBlock    { phis: Vec<MPhi>, insts: Vec<MOp>, preds: Vec<MBlockId>, succs: Vec<MBlockId> }
+MBlock    { phis: Vec<MPhi>, insts: Vec<MOp>, term: MTerm, preds: Vec<MBlockId>, succs: Vec<MBlockId> }
+MTerm     = Jump | CondBr | Ret | Unreachable
 MPhi      { dst: VReg, incoming: Vec<(MBlockId, Operand)> }
 ```
 
 - **`MBlockId`**：`MFunction.blocks` 里的下标，**不是** IR 的 `BlockId`；选择阶段用一张 `HashMap<BlockId, MBlockId>` 换算。所有 id 都是 `usize`，与 IR 的 arena id 一致。
 - **`VReg`**：虚拟寄存器。**`VReg(v.0)` 的名字就是 IR 的 `ValueId`**（`v.0 < module.values.len()`）；选择阶段新造的临时值从 `next_vreg` 起编号。调试时能把 MIR 直接对回 IR，不需要额外的 `HashMap<ValueId, VReg>`。
 - **`PReg`**：物理寄存器 `x0..x31`；`Reg::V` 是分配器要决定去向的虚拟寄存器，`Reg::P` 是物理寄存器。分配前 `Reg::P` 只出现在 ABI 规定的位置（入口形参、返回值、`sp`、`zero`、调用 clobber），分配后所有 `Reg::V` 被替换成 `Reg::P`。`Operand` 只在 `MPhi.incoming` 里出现，表示“寄存器或立即数”。
-- **`Frame`**：`outgoing` 是栈实参区的字节数；`alloca` 把每个 `alloca` 结果值映到固定槽；`spill` 把溢出 vreg 映到槽；`callee_saved` 是实际用到的 s 寄存器；`save_ra` 表示是否保存返回地址；`size` 是最终帧大小（16 对齐）。
+- **`Frame`**：`alloca: HashMap<VReg, StackSlot>` 把每个 `alloca` 结果值映到固定槽；`spill: HashMap<VReg, u32>` 把溢出 vreg 映到相对调整后 `sp` 的字节偏移；`callee_saved` 是实际用到的 s 寄存器；是否保存返回地址由 `MFunction.has_calls` 决定；`size: u32` 是整个栈帧的最终字节数，包含各区和对齐填充，按 16 字节对齐。`size` 由定帧阶段填写，发射器用它调整 `sp`、定位传入的栈参数。
   `alloca` 与 `spill` 不是同一件事：`alloca` 是程序里 `Alloca` 指令要的那块内存，其结果是**地址**（地址值本身也可能被 spill）；`spill` 是分配器给一个**值**找的存放处。同一个 vreg 两者可以同时有——它指向的槽，和存放它自己的槽。
-- **`StackSlot`**：`offset`（相对 `sp`）、`size`、`align`，三者都是字节数。
+- **`StackSlot`**：当前只有 `offset: u32`（相对 alloca 区起点）和 `size: u32`（对象字节数），没有 `align` 字段；alloca 对齐要求从 `TyArena` 读取，布局时计入槽间填充。
+- **`Frame.outgoing`**：本函数调用其他函数时所需的最大栈实参区字节数，在选择每个调用时更新。alloca 先记录区内偏移，实际地址在发射时用 `sp + outgoing + 52 + slot.offset` 换算；spill 偏移已经相对 `sp`，不再加这个前缀。
 
 `MOp` 按用途分四组（完整字段见 `mach.rs`）：
 
@@ -1781,35 +1787,38 @@ MPhi      { dst: VReg, incoming: Vec<(MBlockId, Operand)> }
 |---|---|---|
 | 算术 | `AluRR` / `AluRI` | 三地址 ALU；`AluRI` 的 `imm` 是有符号 12 位 |
 | 访存 | `Load` / `Store` | `Word` 走 `lw/sw`，`ByteU` / `Byte` 走 `lbu/sb` |
-| 控制 | `CondBr` / `Jump` / `Jalr` / `Call` / `Ret` / `Unreachable` | `CondBr` 同时带两个目标；`Jump` 一个；`Call` 是直接调用；`Jalr` 按寄存器地址跳转，选择器当前不产生 |
+| 调用 | `Call` | 按符号名直接调用，返回后继续执行本块后续指令 |
 | 伪指令 | `Copy` / `Li` / `La` / `AddrOfSlot` / `LoadIncomingArg` / `StoreOutgoingArg` | 分配或发射时才落地 |
 
-**use/def 分两个入口**：只读的 `MOp::for_each_use_def` 依次报告每条指令读、写的 `Reg`（含隐式操作数），活跃性与干涉图走它；可变的 `MOp::for_each_reg_mut` 按 `RegRole::{Use, Def}` 报告**显式寄存器字段**的 `&mut Reg`，栈槽基线与 spill 重写走它。pass 不各自 `match MOp`。隐式操作数只在只读侧出现：
+`MTerm` 单独表示块的终结指令：`Jump` 带一个目标，`CondBr` 带两个目标及两个比较寄存器，`Ret` 返回，`Unreachable` 标记不可达。`MBlock::new` 用 `Unreachable` 占位，选择结束时写入实际终结指令。块内执行顺序是 `insts` 后接 `term`；phi 复制直接追加到 `insts`。`MTerm::successors()` 返回去重的后继列表。
+
+**use/def 分两个入口**：只读的 `MOp::for_each_use_def` 依次报告每条指令读、写的 `Reg`（含隐式操作数），活跃性与干涉图走它；可变的 `MOp::for_each_reg_mut` 按 `RegRole::{Use, Def}` 报告**显式寄存器字段**的 `&mut Reg`，栈槽基线与 spill 重写走它。`MTerm` 提供同名接口，条件分支报告两个 use、没有 def。分析和分配必须先遍历块内 `insts`，再访问 `term`；发射也按此顺序。隐式操作数只在只读侧出现：
 
 - `Call` 没有显式结果寄存器，def 是全部 caller-saved（`ra`、`t0-t6`、`a0-a7`）；返回值由紧随其后的 `Copy result, a0` 定义。
-- `Jalr { rd: Some(ra) }` 是间接调用，隐式 def 与 `Call` 相同；`Jalr { rd: None }` 只读基址。
 - `AddrOfSlot` / `LoadIncomingArg` / `StoreOutgoingArg` 隐式读 `sp`。
 - `zero` 作为普通物理寄存器出现在 use 里，不特殊处理。
 
-**caller-saved / callee-saved**：前者是调用会破坏、由调用者自己负责保存的寄存器（`ra`、`t0-t6`、`a0-a7`）；后者是被调函数必须原样恢复的寄存器（`s0-s11`）。**物理寄存器约定**：可分配的是除 `zero` / `ra` / `sp` / `gp` / `tp` 与保留 scratch `t6` 之外的 26 个；`t6` 只给发射阶段的大立即数 / 大偏移临时使用。`a0-a7` 负责传参和返回值；`ra` 在 `has_calls` 时保存。
+**caller-saved / callee-saved**：前者是调用会破坏、由调用者自己负责保存的寄存器（`ra`、`t0-t6`、`a0-a7`）；后者是被调函数必须原样恢复的寄存器（`s0-s11`）。**物理寄存器约定**：可分配的是除 `zero` / `ra` / `sp` / `gp` / `tp` 与保留 scratch `t6` 之外的 26 个；`t6` 供分配器插入的大栈偏移访存与发射阶段的地址展开临时使用。`a0-a7` 负责传参和返回值；`ra` 在 `has_calls` 时保存。
 
-**帧布局**（从低地址到高地址）：
+**帧布局**（目标布局；以下 `sp` 均指函数入口减去 `frame.size` 后的值，从低地址到高地址）：
 
 | 偏移 | 内容 |
 |---|---|
 | `sp + 0` | outgoing args：所有调用里最多的栈实参，每个 4 字节 |
 | `sp + outgoing` | callee-saved 保留区：固定 13 个槽（`s0-s11` + `ra`），共 52 字节 |
-| `sp + outgoing + 52` | alloca 槽：选择阶段定偏移，之后不再移动 |
+| `sp + outgoing + 52` 起 | alloca 区：每个对象先对齐槽起点，再定偏移 |
 | 其后 | spill 槽：分配阶段追加 |
 | — | `frame.size` = 以上总和向上取整到 16 |
 
-每个槽按 `max(align, 4)` 对齐、大小向上取整到 4。第 `i` 个栈实参（`i >= 8`，0-based）在 `callee_sp + frame.size + 4 * (i - 8)`；调用者放在自己的 `sp + 4 * (i - 8)`。callee-saved 区固定预留 13 个槽，不随“实际用了几个 s 寄存器”改变布局——它服务的事是：alloca 偏移在选择阶段就能定死。
+alloca 按对象的类型对齐排列，`bool` 可以紧凑占 1 字节；进入 spill 区前补齐到 4，每个 spill 槽占 4 字节。各区大小包含布局填充。callee-saved 区固定预留 13 个槽，不随实际用量改变。
+
+传入的栈参数属于**调用者的帧**，不计入本函数的 `size`。第 `i` 个参数（`i >= 8`，从 0 编号）位于 `callee_sp + frame.size + 4 * (i - 8)`；调用者写在自己的 `sp + 4 * (i - 8)`。
 
 ### 3.3 运行机制
 
 #### 3.3.1 指令选择
 
-选择器先做一遍函数级预处理，得到六项结果，都存在每函数一个的 `Selector`（`src/backend/select.rs`）里：
+M2 目标选择器维护下列信息；当前 M1 为急切下降，已建立块映射与入口全局地址，折叠相关表尚待启用：
 
 | 字段 | 用途 |
 |---|---|
@@ -1818,9 +1827,9 @@ MPhi      { dst: VReg, incoming: Vec<(MBlockId, Operand)> }
 | `use_count[v]` | 指令、终结指令、phi incoming 的总使用次数 |
 | `phi_used[v]` | v 是否出现在某个 phi 的 incoming 里 |
 | `outside[v]` | v 是否有定义块之外的使用 |
-| `outgoing: u32` | 调用者栈实参区字节数：`max(args.len() - 8) * 4` |
+| `out.frame.outgoing: u32` | 调用者栈实参区字节数：`max(args.len().saturating_sub(8)) * 4` |
 
-`alloca` 偏移依赖 `outgoing`，必须在填槽前定下。mem2reg 留下的 `Nop` 墓碑直接跳过，不当作定义。
+当前 alloca 记录区内偏移，`outgoing` 可随调用下降取最大值；选择结束时将调用区与固定保存区计入 `frame.size`。mem2reg 留下的 `Nop` 墓碑直接跳过，不当作定义。
 
 **急切下降与延迟下降。** `Load`、`Store`、`Call`、`Memcpy` 带内存副作用，按源码顺序**立即**下降；它们的操作数递归下降纯值链。纯值（`Binary` / `Unary` / `Cmp` / `Zext` / `Gep` / `Alloca`）**按需延迟**：只有被急切指令读到、或到了强制落地边界，才发出定义。纯值不碰内存，跨过一条 `store` 不改变块内内存顺序。
 
@@ -1829,9 +1838,9 @@ MPhi      { dst: VReg, incoming: Vec<(MBlockId, Operand)> }
 1. 按源码顺序下降所有急切指令；
 2. 对本块定义的纯值，若 `phi_used[v] || outside[v]` 且尚未落地，在终结指令之前**强制落地**——phi 复制会插在前驱末尾，值必须在那里可用；
 3. 下降终结指令（`CondBr` 可能把 `Cmp` 折进分支）；
-4. 追加 MIR 终结指令：`Br` → `Jump`，`CondBr` → `CondBr`（两目标相同则归一成 `Jump`），`Ret` → 返回复制 + `Ret`，`Unreachable` → 自循环。
+4. 写入 `MBlock.term`：`Br` → `Jump`，`CondBr` → `CondBr`（两目标相同则归一成 `Jump`），`Ret` → `Ret`（返回值复制追加到 `insts`），`Unreachable` → `Unreachable`（发射时展开成自循环）。
 
-**CFG 边在构造时填好。** 选块前先把每个 IR 块建成空 `MBlock`、填满 `block_index`；下降终结指令时用 `block_index` 换算目标，直接写 `succs`，并把当前块推进每个后继的 `preds`。`CondBr` 两目标相同已在第 4 步归一成 `Jump`，不会产生重复边。此后到 phi 之前没有改写边的 pass，不需要重建 CFG。
+**CFG 边在构造时填好。** 选块前先把每个 IR 块建成空 `MBlock`、填满 `block_index`；下降终结指令时用 `block_index` 换算目标，从 `term.successors()` 填 `succs`，并把当前块推进每个后继的 `preds`。`CondBr` 两目标相同已在第 4 步归一成 `Jump`，不会产生重复边。此后到 phi 之前没有改写边的 pass，不需要重建 CFG。
 
 **树边界。** SSA 的 def-use 就是值依赖图，选择器不另建 DAG。一个纯值在下面三种情况下是“树的叶子”，只落地一次、父模式把它当寄存器引用；否则允许递归折进父模式：
 
@@ -1863,7 +1872,7 @@ MPhi      { dst: VReg, incoming: Vec<(MBlockId, Operand)> }
 | `Alloca` | 未被强制落地 | 折成 `sp + slot` |
 | `Gep` | 未被强制落地 | 折成基址 + 静态偏移 |
 | `Phi` | — | `MPhi` |
-| `Br/CondBr/Ret/Unreachable` | — | `Jump` / `CondBr` / `Copy a0` + `Ret` / 自循环 |
+| `Br/CondBr/Ret/Unreachable` | — | `term` 保存 `Jump` / `CondBr` / `Ret` / `Unreachable`；返回值复制在 `insts` |
 
 **常量解析与 ALU 发射分两层。** `Selector` 持有 `&Module`，把 IR 值解析成 `Operand`：`const_i32` 只读常量池（`Int` / `Zero` / `Null`），`operand` 给出 `Imm` 或 `Reg::V(VReg(v.0))`，`reg_of` 把放不进指令字段的常量落成 `Li` 临时寄存器。自由函数 `emit_alu(out, block, op, dst, lhs, rhs)` 只收已解析的 `Operand` 与 `&mut MFunction`，按上表做交换律归一、`Sub` 取负和立即数范围检查。所有计算点（`Binary`、`Cmp`、`Unary`）都只调这两层，不各自 match `ValueKind`。
 
@@ -1884,26 +1893,30 @@ MPhi      { dst: VReg, incoming: Vec<(MBlockId, Operand)> }
 选择阶段把 IR 的 `Phi` 原样保留成 `MPhi`；phi 消除在**选择之后、分配之前**跑。对每个带 phi 的块 `B`：
 
 ```
+phis = take(B.phis)  # 取出后由本次处理持有
 for P in B.preds（快照）:
+    copies = phis.map(|phi| (phi.dst, incoming_of(phi, P)))
+    insts = sequentialize(copies)
+    if insts 为空: continue
     if P.succs.len() > 1:
         P' = split_edge(P, B)       # 只含一条 Jump B 的新块
     else:
         P' = P
-    copies = B.phis.map(|phi| (phi.dst, incoming_of(phi, P)))
-    emit_parallel_copy(P', copies)  # 插在 P' 的终结指令之前
-B.phis.clear()
+    P'.insts.extend(insts)  # 执行时位于独立的 term 之前
 ```
 
 **判据是前驱的后继数**：复制插在 `P` 的终结指令之前；`P` 有多条出边时，复制会在每条边上都执行。`B.preds` 是否为 1 不改变这一点。`split_edge` 把 `P` 的终结指令改指向 `P'`（`Jump` 直接改，`CondBr` 改 then 或 else）。
 
+`run` 每次只处理一条前驱边的复制；`sequentialize` 持有 `Vec<(VReg, Operand)>`，返回指令列表；`split_edge` 同步更新前驱的跳转目标、`succs`、目标的 `preds`，并追加边块。phi 的 incoming 由已取出的列表按原前驱号消费。
+
 **并行复制**用 cycle-breaking 的 sequentialize：
 
-1. 删掉 `dst == src` 的复制。
-2. 反复找“目标不是任何待处理复制的源”的复制，直接发；立即数源也必须满足这条。
-3. 只剩环时，取一条 `d <- s`，新造临时 `t`，发 `t <- s`，把待处理复制里的 `s` 全替换成 `t`，继续。
+1. 删掉 `dst == src` 的复制；全部删完的边不插指令、不拆边。
+2. 建立寄存器源使用计数表 `source_uses`（零计数不保留）。扫描待处理列表，找目标不在计数表中的复制，发出并删除；寄存器源计数减一，立即数不计数。
+3. 只剩环时，取一条 `d <- s`，新造临时 `t`，发 `t <- s`，把待处理复制里的源 `s` 全替换成 `t`，并把 `s` 的使用计数整体转移给 `t`，继续。
 4. 生成的 `Copy` 是伪指令；分配阶段 coalescing，同色复制直接消失。
 
-例：`{a <- b, b <- 5}` 先发 `a <- b`，再发 `b <- 5`。例：`{a <- b, b <- a}` 是环，先 `t <- b`，把待处理复制里的 `b` 换成 `t`，再发 `a <- t`、`b <- a`。
+例：`{a <- b, b <- 5}` 先发 `a <- b`，再发 `b <- 5`。例：`{a <- b, b <- a}` 是环，先 `t <- b`，把待处理复制里作为源的 `b` 换成 `t`，再发 `b <- a`、`a <- t`。
 
 #### 3.3.3 寄存器分配
 
@@ -1916,13 +1929,17 @@ B.phis.clear()
 3. **simplify / select**：反复移除度数 `< K` 的节点（`K = 26`）；没有候选时乐观地压入一个 spill 候选；select 时给不出颜色就真溢出。
 4. **coalescing（合并复制两端）**：对 `Copy { dst: V, src: V }` 合并两端。`src` 是普通 vreg 时用 Briggs 判定（合并后邻居数 `< K`）；`src` 是预着色的 `a0..a7` 时用 George 判定。同色复制在发射时消失。
 5. **spill**：`spilled` 集合里的 vreg 在每次使用前插 `Load`、每次定义后插 `Store`，用新鲜 vreg 承接；重算活跃性、再着色，循环到无溢出（设上限）。槽偏移超过 12 位时先算地址再用 0 偏移。
-6. **收尾**：把所有 `Reg::V` 改写成 `Reg::P`；统计实际用到的 callee-saved 填 `Frame.callee_saved`；`save_ra = has_calls`。
+6. **收尾**：把所有 `Reg::V` 改写成 `Reg::P`；统计实际用到的 callee-saved 填 `Frame.callee_saved`，交给定帧与发射阶段。
 
 #### 3.3.4 定帧与发射
 
-**定帧**发生在分配之后：`frame.size = round_up(outgoing + 52 + alloca 总大小 + spill 总大小, 16)`；`callee_saved` 与 `save_ra` 由分配结果填。`alloca` 槽的偏移在选择阶段已经定死，这里只算总大小。
+**定帧**发生在分配之后：以 `outgoing + 52` 为最低边界，汇总 alloca 区与 spill 区的结束偏移（包含填充），将最高结束偏移向上取整到 16，写入 `Frame.size`；`callee_saved` 使用分配器统计的集合。`alloca` 区内偏移在选择阶段定下，spill 在其后追加。
 
-**prologue / epilogue**：函数符号在 prologue 之前，entry 块另有局部标签——调用走 prologue，跳回 entry 不重跑 prologue。`addi sp, sp, -size`（超过 12 位用 `li t6` + `sub`）；保存 / 恢复用固定偏移 `outgoing + 4*k`（`ra` 在 `outgoing + 48`），只存取实际用到的 s 寄存器。
+例如 `outgoing = 8`、一个 4 字节 alloca、两个 4 字节 spill：各区依次为 `[0,8)`、`[8,60)`、`[60,64)`、`[64,72)`，末尾填充至 80 字节，故 `size = 80`。进入函数执行 `sp -= 80`，返回前执行 `sp += 80`；第一个传入的栈参数在当前 `sp + 80`。即使没有 alloca / spill，固定 52 字节保留区也会使帧至少为 64 字节。
+
+**prologue / epilogue**：函数符号在 prologue 之前，entry 块另有局部标签——调用走 prologue，跳回 entry 不重跑 prologue。入口执行 `addi sp, sp, -size`，返回前执行 `addi sp, sp, size`（各自超出 12 位时先材料化大小，再用 `sub` / `add`）；保存 / 恢复用固定偏移 `outgoing + 4*k`（`ra` 在 `outgoing + 48`），只存取实际用到的 s 寄存器，并在 `has_calls` 时存取 `ra`。
+
+**发射接口**：沿用 `module → emit_function → emit_block → emit_inst`。块标签按 `.L{函数名}_BB{MBlockId.0}` 生成，定义与跳转共用 `block_label`；`MBlock` 不保存文本名字。`emit_inst` 接收最终 `Frame`；立即数、栈地址、栈访存与保存寄存器分别由共用辅助函数展开。大帧调整将有符号偏移材料化到 `t6`，用 `add sp, sp, t6` 完成。
 
 **伪指令落地**：
 
@@ -1930,18 +1947,19 @@ B.phis.clear()
 |---|---|
 | `Li` | 12 位内 `addi rd, zero, imm`；否则 `lui` + `addi`，`hi = (imm as u32).wrapping_add(0x800) >> 12`，`lo = sign_extend12(imm & 0xFFF)` |
 | `La` | `lui rd, %hi(sym)` + `addi rd, rd, %lo(sym)` |
-| `Copy` | 同色省略；异色 `addi dst, src, 0`；立即数源按 `Li` |
-| `AddrOfSlot` | `addi rd, sp, off`；超范围先 `li t6` + `add` |
+| `Copy` | 同色省略；异色 `addi dst, src, 0`；立即数由独立的 `Li` 处理 |
+| `Call` | `lui ra, %hi(callee)` + `jalr ra, %lo(callee)(ra)` |
+| `AddrOfSlot` | `off = outgoing + 52 + slot.offset`；`addi rd, sp, off`，超范围先 `Li t6` + `add` |
 | `LoadIncomingArg` | `lw dst, frame.size + 4*index(sp)`；超范围先算地址 |
-| `StoreOutgoingArg` | `sw src, 4*index(sp)` |
+| `StoreOutgoingArg` | `sw src, 4*index(sp)`；超范围先用 `t6` 算地址 |
 | `Jump` | `jal zero, target` |
-| `CondBr` | `b<cond> rs1, rs2, then; jal zero, else` |
-| `Jalr` | `jalr rd, off(base)`；`Ret` 是 `jalr zero, 0(ra)` |
+| `CondBr` | `b<inv> rs1, rs2, skip; jal zero, then; skip: jal zero, else` |
+| `Ret` | 先恢复保存寄存器与 `sp`，再 `jalr zero, 0(ra)` |
 | `Unreachable` | 局部标签自环 `L: jal zero, L` |
 
-**分支范围**：先按一条指令布局；条件分支距离不在 `[-4096, 4095]` 时改成 `b<inv> .Lskip; jal zero, then; .Lskip: jal zero, else`，重算到稳定（`jal` 有 ±1 MB，课程程序够用）。
+**分支范围**：当前所有条件分支统一用反向短跳跨过一条 `jal`，两个 CFG 目标均由 `jal` 到达；短跳标签是本块标签加 `_else`。`jal` 仍受约 ±1 MiB 范围限制。按实际距离选择短形式留待后续优化。
 
-**数据段**：把每个 `Global` 的 `Const` 按 `TyArena` 布局铺成字节镜像（struct 用 `StructDef.offsets`，array 用元素步长，vec 按 `{ptr,i32,i32}`，bool 1 字节），零段合并成 `.zero`；单个 `.zero` 小于 `1 << 20`，超了拆成多条。用 `.data` + `.p2align`，`Linkage` 决定是否 `.globl`。
+**数据段**：当前全局对象仅包含运行时格式串，初始化器为 `ConstKind::Bytes`。`emit_global` 输出 `.section .rodata` 与 `.p2align 0`，每个对象先输出标签，再按每行最多 16 字节输出十进制 `.byte`；字节包含原有的终止零，不额外补零。空全局表不输出数据段；`External` 全局加 `.globl`。源码 `const` 使用编译期求值结果，不分配全局存储；当前不发射 `.data` / `.bss` 或聚合全局。
 
 **输出形式**：GNU 风格文本；`ret` 发 `jalr zero, 0(ra)`、`mv` 发 `addi`，不用别名伪指令；`%hi` / `%lo` 是重定位语法，不是别名。
 
@@ -2017,10 +2035,10 @@ f:
 
 ### 3.4 后端不变式
 
-- 每个 `MBlock.insts` 以恰好一条终结指令结尾；`preds` / `succs` 与终结指令一致。
+- 每个 `MBlock.term` 恰好保存一条终结指令，`insts` 只含普通指令；`preds` / `succs` 与 `term` 一致。
 - 每条 `MPhi` 的 incoming 块都在 `preds` 里；phi 消除之后所有 `MPhi` 为空。
 - 分配之后指令里不再出现 `Reg::V`；溢出值只在 `Frame.spill` 的槽里。
-- `Frame.outgoing` 覆盖所有 `StoreOutgoingArg` 的 `4 * index`；`Frame.size` 是 16 的倍数。
+- 栈实参区满足每条 `StoreOutgoingArg` 的 `4 * (index + 1) <= outgoing`；`Frame.size` 是 16 的倍数，覆盖固定保存区、全部 alloca / spill 和填充。
 - `alloca` 槽偏移在定帧之后不再改变；`spill` 槽不会与它们重叠。
 
 ---

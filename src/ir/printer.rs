@@ -395,8 +395,8 @@ impl<'a> FnPrinter<'a> {
                 let rhs = self.name(*rhs);
                 writeln!(self.ir, "  {pfx}icmp {op} {lhs}, {rhs}").unwrap();
             }
-            InstKind::Zext { val } => {
-                let from = self.typed(*val);
+            InstKind::Zext { value } => {
+                let from = self.typed(*value);
                 let to = ir_ty_str(&self.m.tys, self.result_ty(inst_id));
                 writeln!(self.ir, "  {pfx}zext {from} to {to}").unwrap();
             }

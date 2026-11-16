@@ -18,7 +18,7 @@ SEMANTIC = target/debug/my-compiler --stage=semantic {source}
 IR = target/debug/my-compiler --emit-ll {source} > {output}
 
 # Required for codegen/optimization tests: write RV32IM assembly to {output} (.s).
-# 后端 M0 只发空 `.text`；契约要求 {output} 存在，故重定向到文件。
+# 后端输出自足的 RV32IM 汇编（函数体与只读格式串），重定向到文件。
 CODEGEN = target/debug/my-compiler --stage=codegen {source} > {output}
 
 # Required alongside IR/CODEGEN: run the assembly with the BUILD runtime in REIMU.

@@ -199,7 +199,7 @@ pub enum InstKind {
         op: CmpOp,
     },
     Zext {
-        val: ValueId,
+        value: ValueId,
     },
     Call {
         callee: FuncId,
@@ -220,7 +220,7 @@ impl InstKind {
         match self {
             InstKind::Phi { incomings } => incomings.iter().map(|(v, _)| *v).collect(),
             InstKind::Binary { lhs, rhs, .. } | InstKind::Cmp { lhs, rhs, .. } => vec![*lhs, *rhs],
-            InstKind::Unary { value, .. } | InstKind::Zext { val: value } => vec![*value],
+            InstKind::Unary { value, .. } | InstKind::Zext { value } => vec![*value],
             InstKind::Load(ptr) => vec![*ptr],
             InstKind::Store { ptr, value } => vec![*ptr, *value],
             InstKind::Gep { base, steps, .. } => {
@@ -254,7 +254,7 @@ impl InstKind {
                     *rhs = value;
                 }
             }
-            InstKind::Unary { value: v, .. } | InstKind::Zext { val: v } => *v = value,
+            InstKind::Unary { value: v, .. } | InstKind::Zext { value: v } => *v = value,
             InstKind::Load(ptr) => *ptr = value,
             InstKind::Store { ptr, .. } if index == 0 => *ptr = value,
             InstKind::Store { value: v, .. } => *v = value,
@@ -562,7 +562,7 @@ mod tests {
         round_trip(InstKind::Binary { lhs: ValueId(0), rhs: ValueId(1), op: BinOp::Add }, &[0, 1]);
         round_trip(InstKind::Cmp { lhs: ValueId(0), rhs: ValueId(1), op: CmpOp::Eq }, &[0, 1]);
         round_trip(InstKind::Unary { op: UnOp::Neg, value: ValueId(0) }, &[0]);
-        round_trip(InstKind::Zext { val: ValueId(0) }, &[0]);
+        round_trip(InstKind::Zext { value: ValueId(0) }, &[0]);
         round_trip(InstKind::Load(ValueId(0)), &[0]);
         round_trip(InstKind::Store { ptr: ValueId(0), value: ValueId(1) }, &[0, 1]);
         round_trip(

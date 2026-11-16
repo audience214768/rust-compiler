@@ -870,7 +870,7 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 
 ### 8.1 选择器预处理
 
-每个函数先扫出下面六项，再开始下降。六项与 `materialized` 都是 `Selector`（`src/backend/select.rs`）的字段。M1 先做**急切下降**时只需 `block_index` 与 `outgoing`；其余四项（`def_block` / `use_count` / `phi_used` / `outside`）与 `materialized` 服务折叠，随 M2 的规则表一起加。
+下表列出 M2 折叠所需的信息。当前 M1 先建立 `block_index`，按顺序急切下降；`out.frame.outgoing` 在下降调用时更新，其余四张分析表与 `materialized` 尚未启用。入口参数复制之后，扫描本函数操作数，对实际引用的全局值统一生成 `La`。
 
 | 名字 | 类型 | 怎么填 |
 |---|---|---|
@@ -879,7 +879,7 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 | `use_count` | `Vec<u32>` | 每条指令 `operands()` + 终结指令 `operands()` + 每个 phi incoming 的值，各加一 |
 | `phi_used` | `Vec<bool>` | 扫所有 `InstKind::Phi` 的 `incomings`；出现在里面的值置 true |
 | `outside` | `Vec<bool>` | 对每个使用点，若 `def_block[v] != 使用所在块` 置 true（phi incoming 也算一次使用） |
-| `outgoing` | `u32` | 扫所有 `InstKind::Call` 的 `args`，取 `max(args.len().saturating_sub(8)) * 4` |
+| `out.frame.outgoing` | `u32` | 下降每个 `Call` 时更新 `max(args.len().saturating_sub(8)) * 4` |
 
 `materialized: Vec<bool>`（按 `ValueId` 下标）记录“这条值的定义已经发出”，初始全 false。`Nop` 墓碑直接跳过；它不产生值、不参与 `def_block`。
 
@@ -918,6 +918,8 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 | `Not`（`i1`） | `AluRI { op: Xor, rd, rs1: x, imm: 1 }` |
 | `Not`（`i32`） | `AluRI { op: Xor, rd, rs1: x, imm: -1 }` |
 
+`Not` 按结果类型选择掩码：`i1` 用 1，`i32` 用 -1；操作数先经 `operand`，再交给 `emit_alu`，常量不能直接用其 `ValueId` 当寄存器。布尔值在寄存器中保持 0/1。
+
 **`Cmp`**（结果 0/1）：
 
 | IR op | MIR |
@@ -942,12 +944,14 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 | `Load(ptr)`，结果 `i1` | 同上 | `Load ByteU` |
 | `Store { ptr, value }`，值 `i32` / `ptr` | 同上 | `Store Word` |
 | `Store`，值 `i1` | 同上 | `Store Byte` |
-| `Alloca` | 未被强制落地 | 不单独发；后续 `Gep` / load / store 直接用 `sp + slot` |
+| `Alloca` | 未被强制落地 | 不单独发；后续 `Gep` / load / store 直接用 `sp + frame.outgoing + 52 + slot.offset` |
 | `Alloca` | 被强制落地 | `AddrOfSlot { dst, slot }` |
 | `Gep` | 未被强制落地 | 不单独发；地址折成 base + 静态偏移 |
 | `Gep` | 被强制落地 | 见 §8.3，结果写进新 vreg |
 
-**终结 / 调用**：
+`Load` 的宽度由**结果值的类型**决定，不检查指针操作数自身的类型：指针操作数即使指向 bool，自身仍为 `ptr`。结果为 `i1` 用 `ByteU`，结果为 `i32` 或 `ptr` 用 `Word`。
+
+**终结 / 调用**：`Jump` / `CondBr` / `Ret` / `Unreachable` 属于独立的 `MTerm`，写入 `MBlock.term`；返回值复制和调用保存在 `insts`。当前条件分支先使用已落地的 0/1 值，下面的比较融合留待 M2。CFG 从选出的 `term.successors()` 建立，两目标相同的条件分支归一成 `Jump`。
 
 | IR | MIR |
 |---|---|
@@ -957,11 +961,10 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 | `Ret(Some(v))` | `Copy { dst: P(a0), src: Reg(v) }` + `Ret`；`v` 是常量时发 `Li { dst: P(a0), imm }` |
 | `Ret(None)` | `Ret` |
 | `Unreachable` | `Unreachable` |
-| `Call { callee: Direct(f), args }` | 前 8 个 `Copy` 到 `a0..a7`；其余 `StoreOutgoingArg`；`Call { callee: name }`；有返回值时 `Copy result, P(a0)` |
-| `Call { callee: Indirect(p), args }` | 同上，最后 `Jalr { rd: Some(P(ra)), base: p, off: 0 }` |
+| `Call { callee: FuncId, args }` | 前 8 个 `Copy` 到 `a0..a7`；其余 `StoreOutgoingArg`；`Call { callee: name }`；有返回值时 `Copy result, P(a0)` |
 | `Memcpy { dst, src, len }` | `dst→a0`、`src→a1`、长度→`a2`，`Call { callee: "memcpy" }` |
 
-`sret` 不需要特判：IR 里它已经是 `args[0]`，照常当第一个实参传进 `a0`。`has_calls` 在出现 `Call` / `Memcpy` / `Jalr ra` 时置 true。
+`sret` 不需要特判：IR 里它已经是 `args[0]`，照常当第一个实参传进 `a0`。`has_calls` 在出现 `Call` / `Memcpy` 时置 true。当前 IR 与 MIR 的调用均按符号名直接调用；MIR 不单独表示汇编指令 `jalr`，它由 `Call` / `Ret` 发射。
 
 **`CondBr` 的 `Cmp` 融合**（`use_count == 1` 且未被迫落地）：
 
@@ -996,7 +999,7 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 
 维护“基址 + 静态偏移”二元组 `(base, off)`：
 
-- 基址是普通值 → `Reg(v)`；基址是未落地的 `Alloca` → `Sp + slot.offset`。
+- 基址是普通值 → `Reg(v)`；基址是未落地的 `Alloca` → `Sp + frame.outgoing + 52 + slot.offset`。
 - 常数下标直接累加进 `off`。
 - 遇到 `Value` 下标：先把 `off` 加进基址（12 位内 `AluRI Add`，否则 `Li` + `AluRR Add`），`off` 清零；再算 `index * stride`（2 的幂用 `slli`，否则 `Li stride` + `AluRR Mul`），`AluRR Add` 到基址。§8.1 的 `pointee` / `cur` 决定 `stride`。
 - 最终用作 load / store 基址时，`off` 在 12 位内就折进 `Load` / `Store` 的 `off`；超范围就先算出地址再用 `off: 0`。
@@ -1006,7 +1009,7 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 
 ### 8.4 并行复制的顺序化
 
-`phi.rs` 的输入是 `(dst, src)` 列表，其中 `src` 是 `Operand`（寄存器或立即数）。算法：
+`phi.rs` 为每条前驱边收集 `(dst, src)` 列表，其中 `src` 是 `Operand`（寄存器或立即数）。顺序化结果追加到插入块的 `insts`，执行顺序位于独立的 `term` 之前；拆边直接修改 `term` 并同步 CFG。算法：
 
 ```
 pending = 去掉 dst == src 的复制
@@ -1023,29 +1026,42 @@ while pending 非空:
 out
 ```
 
+实现用 `source_uses: HashMap<Reg, usize>` 统计 `pending` 中每个寄存器源的出现次数，零计数删除。就绪条件等价于目标不在表中；发出并删除复制后递减其源计数；打断环并替换全部源 `s` 时，将 `s` 的计数整体转移给 `t`。计数仅描述剩余复制，不包含已发出的指令。
+
 立即数源不参与“源”集合，所以永远不阻塞就绪判断。例：
 
 - `{a <- b, b <- 5}`：`a <- b` 的 dst `a` 不是任何源 ⇒ 先发；再发 `b <- 5`。反过来先发 `b <- 5` 会让 `a <- b` 读到 5。
-- `{a <- b, b <- a}`：无就绪项 ⇒ 取 `a <- b`，发 `t <- b`，把 `b <- a` 的 `b` 换成 `t` ⇒ 发 `a <- t`、`b <- a`。
+- `{a <- b, b <- a}`：无就绪项 ⇒ 取 `a <- b`，发 `t <- b`，把 `a <- b` 的源 `b` 换成 `t` ⇒ 待处理项为 `{a <- t, b <- a}`，先发 `b <- a`，再发 `a <- t`。
 
 `Copy` 是伪指令；分配阶段做 coalescing，同色复制在发射时省略。
 
 ### 8.5 栈帧字节表与 ABI
 
-**帧内偏移**（`o = Frame.outgoing`）：
+当前 `Frame` 保存 `alloca`、`spill`、`callee_saved`、`size`、`outgoing`；是否保存 `ra` 直接使用 `MFunction.has_calls`。alloca 槽记录区内偏移，spill 槽记录相对调整后 `sp` 的偏移。
+
+**帧内偏移**（`o` 为最大栈实参区字节数；`sp` 为入口减去 `frame.size` 后的栈指针）：
 
 | 偏移 | 大小 | 内容 |
 |---|---|---|
 | `sp + 0` | `o` | outgoing args（`StoreOutgoingArg` 的 `4 * index`） |
 | `sp + o` | 52 | callee-saved 保留区：`s0..s11` 在 `o + 0..o + 44`，`ra` 在 `o + 48` |
-| `sp + o + 52` | alloca 总大小 | 每个 `alloca` 槽按 `max(align, 4)` 对齐、大小向上取整到 4 |
-| 其后 | spill 总大小 | 每个溢出 vreg 一个 4 字节槽 |
-| `sp + frame.size` | — | `frame.size = align16(o + 52 + alloca + spill)` |
+| `sp + o + 52` 起 | alloca 区（含填充） | 先对齐每个槽起点，再按对象大小预留空间 |
+| 其后 | spill 区 | 每个溢出 vreg 一个 4 字节槽 |
+| 最后 | 尾部填充 | 将整个帧向上取整到 16 字节 |
+| `sp + frame.size` | — | 本函数调整前的 `sp`，也是第一个传入栈参数的位置 |
 
-- `outgoing = max over Call (max(0, args.len() - 8)) * 4`，在选 alloca 槽之前定下。
+- `outgoing = max over Call (args.len().saturating_sub(8)) * 4`，在下降调用时累计。
+- 选择阶段用 `frame.size` 从 0 累计 alloca 区大小。每个对象先按 `type_align` 对齐起点，再记录 `StackSlot { offset: cursor, size: type_size }`，推进 `type_size`；`StackSlot` 没有 `align` 字段。选择结束时加上 `outgoing + 52`。
+- 分配器只收集本函数指令及终结指令中的实际 vreg，不遍历 `0..next_vreg`；将当前大小补齐到 4 后，每个 vreg 分配一个 4 字节槽。`Frame.spill[v]` 保存相对当前 `sp` 的字节偏移（`u32`）。
+- use 前用 `t0/t1` 载入，def 用 `t2` 承接并写回，同一条指令重复使用同一源时只加载一次；分支操作数也要加载。槽偏移超过 2047 时，用保留的 `t6` 形成 `sp + offset`，再以 0 偏移访问。
+- 定帧从 `outgoing + 52`、所有 `outgoing + 52 + slot.offset + slot.size`、所有 `spill_offset + 4` 取最大结束位置，再向上取整到 16。没有任何槽时也至少为 64 字节；52 字节区已含 `ra`，不再追加 4 字节。
 - 第 `i >= 8` 个栈实参在 `callee_sp + frame.size + 4 * (i - 8)`；调用者写 `sp + 4 * (i - 8)`。
+- 传入栈参数位于调用者的帧中，不计入被调函数的 `size`；`LoadIncomingArg.index` 从第一个栈参数的 0 开始编号。
 - `callee_saved` 只列实际用到的 s 寄存器；prologue/epilogue 只存取它们。
-- `save_ra = has_calls`。
+- 分配器统计实际写入的 `callee_saved`；选择器遇到会覆盖 `ra` 的调用（含 `Memcpy` 展开的调用）设置 `has_calls`，发射器据此保存／恢复 `ra`。
+- 发射器在入口执行 `sp -= size`，在每个正常返回出口先恢复保存的寄存器，再执行 `sp += size`，最后跳回 `ra`。`size` / 槽偏移超出立即数范围时按 §8.6 展开。
+
+例如 `o = 8`、一个 4 字节 alloca、两个 spill：保存区结束于 60，alloca 结束于 64，spill 结束于 72，最终 `size = 80`。传入栈参数从当前 `sp + 80` 开始。
 
 **调用约定**：
 
@@ -1054,7 +1070,7 @@ out
 | 参数 / 返回值 | `a0-a7` / `a0` |
 | caller-saved | `ra`、`t0-t6`、`a0-a7` |
 | callee-saved | `s0-s11` |
-| 保留 | `zero`、`sp`、`gp`、`tp`、`t6`（发射用 scratch） |
+| 保留 | `zero`、`sp`、`gp`、`tp`、`t6`（栈访存／发射用 scratch） |
 | 可分配 | 其余 26 个 |
 
 `sret` 的隐藏指针是 `args[0]`，照常走 `a0`。外部边界（机器 `main`、REIMU libc、三个 I/O 包装）与内部函数共用这一套。
@@ -1068,13 +1084,13 @@ out
 | `Li { imm }` | 12 位内：`addi rd, zero, imm`；否则 `lui rd, hi` + `addi rd, rd, lo` |
 | `La { sym }` | `lui rd, %hi(sym)` + `addi rd, rd, %lo(sym)` |
 | `Copy { dst, src }` | 同色：省略；异色：`addi dst, src, 0` |
-| `AddrOfSlot { slot }` | `off = frame.alloca[slot].offset`；12 位内 `addi rd, sp, off`；否则 `li t6, off` + `add t6, sp, t6` + `addi rd, t6, 0` |
+| `AddrOfSlot { slot }` | `off = frame.outgoing + 52 + frame.alloca[slot].offset`；12 位内 `addi rd, sp, off`；否则材料化 `off` 到 `t6`，再 `add rd, sp, t6` |
 | `LoadIncomingArg { index }` | `off = frame.size + 4 * index`；12 位内 `lw dst, off(sp)`；否则先算地址再 `lw dst, 0(tmp)` |
 | `StoreOutgoingArg { index }` | `sw src, 4 * index(sp)`；超范围先 `li t6, off` + `add t6, sp, t6` 再 `sw src, 0(t6)` |
 | `Jump` | `jal zero, target` |
-| `CondBr` | `b<cond> rs1, rs2, then` + `jal zero, else` |
-| `Jalr { rd, base, off }` | `jalr rd, off(base)`；`rd = None` 时写 `zero` |
-| `Ret` | `jalr zero, 0(ra)` |
+| `CondBr` | `b<inv> rs1, rs2, skip; jal zero, then; skip: jal zero, else` |
+| `Call { callee }` | `lui ra, %hi(callee)` + `jalr ra, %lo(callee)(ra)` |
+| `Ret` | 恢复实际保存的 s 寄存器及 `ra`、回收栈帧，再 `jalr zero, 0(ra)` |
 | `Unreachable` | `L: jal zero, L`（每个块一个唯一局部标签） |
 
 **`Li` 的拆分**（与 REIMU 的 `split_lo_hi` 一致）：
@@ -1085,7 +1101,7 @@ let lo = ((imm as u32) << 20) as i32 >> 20;   // 符号扩展低 12 位
 // 12 位内（-2048..=2047）直接 addi；否则 lui rd, hi; addi rd, rd, lo
 ```
 
-**分支松弛**：先按“每条 `CondBr` 一条条件分支 + 一条 `jal`”布局，记录每个标签的地址；若某条条件分支的距离不在 `[-4096, 4095]`，把它改成：
+**条件分支范围处理**：当前每条 `CondBr` 统一发以下形式，条件分支只跨过一条 `jal`：
 
 ```asm
 b<inv> rs1, rs2, .Lskip
@@ -1094,15 +1110,14 @@ jal     zero, then
 jal     zero, else
 ```
 
-`<inv>` 是条件取反（`Eq↔Ne`、`Slt↔Sge`、`Ult↔Uge`）。改完重算，直到没有超范围的条件分支。`jal` 有 ±1 MiB，课程程序足够。
+`<inv>` 是条件取反（`Eq↔Ne`、`Slt↔Sge`、`Ult↔Uge`）。局部标签取 `.L{函数名}_BB{块号}_else`；`jal` 仍有约 ±1 MiB 的限制。后续可按布局距离选择短形式。
 
 ### 8.7 数据段
 
-对每个 `Global`：
+Rx 没有 `static` 声明；源码 `const` 按编译期值使用，不分配全局存储。当前 `Module.globals` 仅含运行时格式串：
 
-1. 从 `init` 的 `Const` 递归铺字节。`Int` 按 `Ty` 截断成 4 字节；`Zero` / `Null` 按类型铺零；`Bytes` 逐字节 `.byte`；`Aggregate` 按 `IrTy` 走布局（struct 用 `StructDef.offsets`，array 用元素步长，vec 按 `{ptr, i32, i32}` 的 0/4/8）。
-2. 连续的零合并成 `.zero n`；单个 `n` 必须 `< 1 << 20`（REIMU 对 `>= 1 << 20` 报错），超了拆成多条。
-3. 段头：`.data` + `.p2align <log2(align)>`；`Linkage::External` 加 `.globl name`，`Internal` / `Private` 不加。
-4. 符号名去掉前导 `@`；局部标签用 `.L` 前缀，避免与用户符号冲突。
+1. 全局表非空时输出 `.section .rodata` 和 `.p2align 0`，不输出 `.data` / `.bss`。
+2. 定义名与 `La` 引用统一去掉前导 `@`，沿用裸名；`External` 加 `.globl`，`Internal` / `Private` 不加。
+3. 从 `global.init` 读取 `ConstKind::Bytes`，每行最多 16 字节输出 `.byte`，每行以换行结束；末尾的 NUL 已在字节序列中，不额外补零。
 
-当前唯一的全局是格式串（`Bytes`），`Aggregate` 分支是给将来的常量全局留的。
+非字节串初始化器违反当前后端契约，不实现通用聚合全局布局。

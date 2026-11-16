@@ -1,12 +1,15 @@
-//! IR → MIR 的指令选择。M1 只覆盖直线代码，规则表在 M2 填。
+//! IR → MIR 的急切指令选择；地址与比较折叠规则留到 M2。
 
-use std::collections::HashMap;
+use std::cmp::max;
+use std::collections::{BTreeSet, HashMap};
 
 use super::abi::{ARG_REGS, ZERO};
-use super::mach::{AluOp, LoadOp, MBlock, MBlockId, MFunction, MOp, Operand, Reg, StackSlot, VReg};
+use super::mach::{
+    AluOp, LoadOp, MBlock, MBlockId, MFunction, MOp, Operand, Reg, StackSlot, VReg,
+    MPhi, MTerm, BrOp, StoreOp
+};
 use crate::ir::{
-    BinOp, BlockId, CmpOp, ConstKind, FuncId, Function, GepIndex, InstKind, Module, Terminator,
-    ValueId, ValueKind, MemLen
+    BinOp, BlockId, CmpOp, ConstKind, FuncId, Function, GepIndex, InstKind, IrTy, MemLen, Module, Terminator, UnOp, ValueId, ValueKind
 };
 
 use crate::sema::TyKind;
@@ -26,8 +29,6 @@ struct Selector<'a> {
     phi_used: Vec<bool>,
     /// 有定义块之外的使用（phi incoming 记在前驱块）。
     outside: Vec<bool>,
-    /// 调用者栈实参区字节数：`max(args.len() - 8) * 4`。
-    outgoing: u32,
 
     /// 正在构建的 MIR。
     out: MFunction,
@@ -41,18 +42,6 @@ pub fn function(module: &Module, func_id: FuncId) -> MFunction {
 
 fn round_up(x: u32, a: u32) -> u32 {
     (x + a - 1) / a * a
-}
-
-pub fn successors(t: &Terminator) -> Vec<BlockId> {
-    match t {
-        Terminator::Br(b) => vec![*b],
-        Terminator::CondBr {
-            then_branch,
-            else_branch,
-            ..
-        } => vec![*then_branch, *else_branch],
-        Terminator::Ret(_) | Terminator::Unreachable => Vec::new(),
-    }
 }
 
 fn translate_bin(op: &BinOp) -> AluOp {
@@ -174,7 +163,6 @@ impl<'a> Selector<'a> {
             use_count: vec![0; n],
             phi_used: vec![false; n],
             outside: vec![false; n],
-            outgoing: 0,
             out: MFunction {
                 name: func
                     .name
@@ -205,8 +193,8 @@ impl<'a> Selector<'a> {
     fn operand(&self, v: ValueId) -> Operand {
         match &self.module.values[v.0].kind {
             ValueKind::Const(_) => Operand::Imm(self.const_i32(v).expect("标量常量")),
-            ValueKind::Inst(_) | ValueKind::Param { .. } => Operand::Reg(Reg::V(VReg(v.0))),
-            ValueKind::Global(_) => unreachable!("M2: 入口 La"),
+            ValueKind::Inst(_) | ValueKind::Param { .. } | ValueKind::Global(_) =>
+                Operand::Reg(Reg::V(VReg(v.0))),
         }
     }
 
@@ -228,36 +216,35 @@ impl<'a> Selector<'a> {
         let func = self.func;
         let ir_block = func.blocks[block_id];
         let mblock_id = self.block_index[&ir_block];
-
         for inst_id in &module.blocks[ir_block.0].insts {
+            let result = module.insts[inst_id.0].result;
             match &module.insts[inst_id.0].kind {
                 InstKind::Alloca(ty_id) => {
-                    let result = module.insts[inst_id.0].result.expect("alloca 有结果");
                     let size = module.tys.size_of(*ty_id);
+                    self.out.frame.size = round_up(self.out.frame.size, module.tys.align_of(*ty_id));
                     self.out.frame.alloca.insert(
-                        VReg(result.0),
+                        VReg(result.unwrap().0),
                         StackSlot {
-                            offset: self.outgoing + 52,
+                            offset: self.out.frame.size,
                             size,
                         },
                     );
                     self.out.blocks[mblock_id.0].emit(MOp::AddrOfSlot {
-                        dst: Reg::V(VReg(result.0)),
-                        slot: VReg(result.0),
+                        dst: Reg::V(VReg(result.unwrap().0)),
+                        slot: VReg(result.unwrap().0),
                     });
-                    self.outgoing = round_up(self.outgoing + size, module.tys.align_of(*ty_id));
+                    self.out.frame.size = self.out.frame.size + size;
                 }
                 InstKind::Binary { lhs, rhs, op } => {
                     self.use_value(ir_block, *lhs);
                     self.use_value(ir_block, *rhs);
                     let lhs = self.operand(*lhs);
                     let rhs = self.operand(*rhs);
-                    let result = module.insts[inst_id.0].result.expect("binary 有结果");
                     emit_alu(
                         &mut self.out,
                         mblock_id,
                         translate_bin(op),
-                        Reg::V(VReg(result.0)),
+                        Reg::V(VReg(result.unwrap().0)),
                         lhs,
                         rhs,
                     );
@@ -267,79 +254,144 @@ impl<'a> Selector<'a> {
                     self.use_value(ir_block, *rhs);
                     let lhs = self.operand(*lhs);
                     let rhs = self.operand(*rhs);
-                    let result = Reg::V(VReg(
-                        module.insts[inst_id.0].result.expect("binary 有结果").0,
-                    ));
                     match op {
                         CmpOp::Eq => {
-                            emit_alu(&mut self.out, mblock_id, AluOp::Xor, result, lhs, rhs);
+                            emit_alu(
+                                &mut self.out, 
+                                mblock_id, 
+                                AluOp::Xor, 
+                                Reg::V(VReg(result.unwrap().0)), 
+                                lhs, 
+                                rhs);
                             emit_alu(
                                 &mut self.out,
                                 mblock_id,
                                 AluOp::Sltu,
-                                result,
-                                Operand::Reg(result),
+                                Reg::V(VReg(result.unwrap().0)),
+                                Operand::Reg(Reg::V(VReg(result.unwrap().0))),
                                 Operand::Imm(1),
                             );
                         }
                         CmpOp::Ne => {
-                            emit_alu(&mut self.out, mblock_id, AluOp::Xor, result, lhs, rhs);
+                            emit_alu(
+                                &mut self.out, 
+                                mblock_id, 
+                                AluOp::Xor, 
+                                Reg::V(VReg(result.unwrap().0)), 
+                                lhs, 
+                                rhs
+                            );
                             emit_alu(
                                 &mut self.out,
                                 mblock_id,
                                 AluOp::Sltu,
-                                result,
+                                Reg::V(VReg(result.unwrap().0)),
                                 Operand::Reg(Reg::P(ZERO)),
-                                Operand::Reg(result),
+                                Operand::Reg(Reg::V(VReg(result.unwrap().0))),
                             );
                         }
                         CmpOp::Sge => {
-                            emit_alu(&mut self.out, mblock_id, AluOp::Slt, result, lhs, rhs);
+                            emit_alu(
+                                &mut self.out, 
+                                mblock_id, 
+                                AluOp::Slt, 
+                                Reg::V(VReg(result.unwrap().0)), 
+                                lhs, 
+                                rhs
+                            );
                             self.out.blocks[block_id].emit(MOp::AluRI {
                                 op: AluOp::Xor,
-                                rd: result,
-                                rs1: result,
+                                rd: Reg::V(VReg(result.unwrap().0)),
+                                rs1: Reg::V(VReg(result.unwrap().0)),
                                 imm: 1,
                             });
                         }
                         CmpOp::Sgt => {
-                            emit_alu(&mut self.out, mblock_id, AluOp::Slt, result, rhs, lhs);
+                            emit_alu(
+                                &mut self.out, 
+                                mblock_id, 
+                                AluOp::Slt, 
+                                Reg::V(VReg(result.unwrap().0)), 
+                                rhs, 
+                                lhs
+                            );
                         }
                         CmpOp::Sle => {
-                            emit_alu(&mut self.out, mblock_id, AluOp::Slt, result, rhs, lhs);
+                            emit_alu(
+                                &mut self.out, 
+                                mblock_id, 
+                                AluOp::Slt, 
+                                Reg::V(VReg(result.unwrap().0)), 
+                                rhs, 
+                                lhs
+                            );
                             self.out.blocks[block_id].emit(MOp::AluRI {
                                 op: AluOp::Xor,
-                                rd: result,
-                                rs1: result,
+                                rd: Reg::V(VReg(result.unwrap().0)),
+                                rs1: Reg::V(VReg(result.unwrap().0)),
                                 imm: 1,
                             });
                         }
                         CmpOp::Slt => {
-                            emit_alu(&mut self.out, mblock_id, AluOp::Slt, result, lhs, rhs);
+                            emit_alu(
+                                &mut self.out, 
+                                mblock_id, 
+                                AluOp::Slt, 
+                                 Reg::V(VReg(result.unwrap().0)), 
+                                lhs, 
+                                rhs);
                         }
                         CmpOp::Uge => {
-                            emit_alu(&mut self.out, mblock_id, AluOp::Sltu, result, lhs, rhs);
+                            emit_alu(
+                                &mut self.out, 
+                                mblock_id, 
+                                AluOp::Sltu, 
+                                Reg::V(VReg(result.unwrap().0)), 
+                                lhs, 
+                                rhs
+                            );
                             self.out.blocks[block_id].emit(MOp::AluRI {
                                 op: AluOp::Xor,
-                                rd: result,
-                                rs1: result,
+                                rd: Reg::V(VReg(result.unwrap().0)),
+                                rs1: Reg::V(VReg(result.unwrap().0)),
                                 imm: 1,
                             });
                         }
                         CmpOp::Ugt => {
-                            emit_alu(&mut self.out, mblock_id, AluOp::Sltu, result, rhs, lhs);
+                            emit_alu(
+                                &mut self.out, 
+                                mblock_id, 
+                                AluOp::Sltu, 
+                                Reg::V(VReg(result.unwrap().0)), 
+                                rhs, 
+                                lhs
+                            );
                         }
                         CmpOp::Ule => {
-                            emit_alu(&mut self.out, mblock_id, AluOp::Sltu, result, rhs, lhs);
+                            emit_alu(
+                                &mut self.out, 
+                                mblock_id, 
+                                AluOp::Sltu, 
+                                Reg::V(VReg(result.unwrap().0)), 
+                                rhs, 
+                                lhs
+                            );
                             self.out.blocks[block_id].emit(MOp::AluRI {
                                 op: AluOp::Xor,
-                                rd: result,
-                                rs1: result,
+                                rd: Reg::V(VReg(result.unwrap().0)),
+                                rs1: Reg::V(VReg(result.unwrap().0)),
                                 imm: 1,
                             });
                         }
                         CmpOp::Ult => {
-                            emit_alu(&mut self.out, mblock_id, AluOp::Sltu, result, lhs, rhs);
+                            emit_alu(
+                                &mut self.out, 
+                                mblock_id, 
+                                AluOp::Sltu, 
+                                Reg::V(VReg(result.unwrap().0)), 
+                                lhs, 
+                                rhs
+                            );
                         }
                     }
                 }
@@ -347,21 +399,28 @@ impl<'a> Selector<'a> {
                     for i in 0..args.len() {
                         self.use_value(ir_block, args[i]);
                         if i < 8 {
-                            self.out.blocks[block_id].emit(MOp::Copy {
-                                dst: Reg::P(ARG_REGS[i]),
-                                src: Reg::V(VReg(args[i].0)),
-                            });
+                            let src = self.operand(args[i]);
+                            self.out.blocks[block_id].emit(MOp::assign(Reg::P(ARG_REGS[i]), src));
                         } else {
+                            let src = self.reg_of(mblock_id, args[i]);
                             self.out.blocks[block_id].emit(MOp::StoreOutgoingArg {
-                                src: Reg::V(VReg(args[i].0)),
+                                src,
                                 index: i - 8,
                             });
                         }
                     }
+                    self.out.frame.outgoing = max(self.out.frame.outgoing, args.len().saturating_sub(8) as u32 * 4);
+                    self.out.has_calls = true;
                     let name = &self.module.funcs[callee.0].name;
                     self.out.blocks[mblock_id.0].emit(MOp::Call {
                         callee: name.strip_prefix('@').unwrap_or(name).to_string(),
                     });
+                    if let Some(result) = result {
+                        self.out.blocks[mblock_id.0].emit(MOp::Copy {
+                            dst: Reg::V(VReg(result.0)),
+                            src: Reg::P(ARG_REGS[0]),
+                        });
+                    }
                 }
                 InstKind::Gep {
                     pointee,
@@ -370,77 +429,63 @@ impl<'a> Selector<'a> {
                 } => {
                     self.use_value(ir_block, *base);
                     let mut cur = *pointee;
-                    let result = Reg::V(VReg(module.insts[inst_id.0].result.unwrap().0));
-                    if let Some(imm) = self.const_i32(*base) {
-                        self.out.blocks[block_id].emit(MOp::Li { dst: result, imm });
-                    } else {
-                        self.out.blocks[block_id].emit(MOp::Copy {
-                            dst: result,
-                            src: Reg::V(VReg(base.0)),
-                        });
-                    }
-                    for step in steps.iter() {
-                        match step {
-                            GepIndex::Const(imm) => {
-                                self.out.blocks[block_id].emit(MOp::AluRI {
-                                    op: AluOp::Add,
-                                    rd: result,
-                                    rs1: result,
-                                    imm: imm * module.tys.size_of(cur) as i32,
-                                });
-                            }
-                            GepIndex::Value(value_id) => {
-                                let tmp = self.out.alloc_vreg();
-                                self.out.blocks[block_id].emit(MOp::AluRI {
-                                    op: AluOp::Mul,
-                                    rd: Reg::V(tmp),
-                                    rs1: Reg::V(VReg(value_id.0)),
-                                    imm: module.tys.size_of(cur) as i32,
-                                })
-                            }
-                        }
-                        match module.tys.kind_of(cur) {
-                            TyKind::Array { elem, .. } => {
-                                cur = elem;
-                            }
-                            TyKind::Struct(struct_id) => {
-                                let struct_def = module.tys.struct_def(struct_id);
-                                if let GepIndex::Const(imm) = step {
-                                    cur = struct_def.fields[*imm as usize].1;
-                                } else {
-                                    unreachable!("struct should be index by const")
+                    let dst = Reg::V(VReg(result.unwrap().0));
+                    let base = self.operand(*base);
+                    self.out.blocks[mblock_id.0].emit(MOp::assign(dst, base));
+                    for (index, step) in steps.iter().enumerate() {
+                        let stride = if index == 0 {
+                            module.tys.size_of(cur)
+                        } else {
+                            match module.tys.kind_of(cur) {
+                                TyKind::Array { elem, .. } => {
+                                    cur = elem;
+                                    module.tys.size_of(cur)
                                 }
-                            }
-                            TyKind::Vec(inner) => {
-                                if let GepIndex::Const(imm) = step {
-                                    let usize_ty = module.tys.id_of(TyKind::Usize);
-                                    match imm {
-                                        0 => {
-                                            cur = inner;
-                                        }
-                                        1 | 2 => {
-                                            cur = usize_ty;
-                                        }
-                                        _ => {
-                                            unreachable!("vec only have 3 field")
-                                        }
-                                    }
-                                } else {
-                                    unreachable!("vec should index by const")
+                                TyKind::Struct(struct_id) => {
+                                    let GepIndex::Const(field) = step else { unreachable!("struct field index") };
+                                    let def = module.tys.struct_def(struct_id);
+                                    let offset = def.offsets[*field as usize] as i32;
+                                    cur = def.fields[*field as usize].1;
+                                    emit_alu(&mut self.out, mblock_id, AluOp::Add, dst,
+                                        Operand::Reg(dst), Operand::Imm(offset));
+                                    continue;
                                 }
+                                TyKind::Vec(inner) => {
+                                    let GepIndex::Const(field) = step else { unreachable!("vec field index") };
+                                    assert!((0..=2).contains(field));
+                                    cur = if *field == 0 { inner } else { module.tys.id_of(TyKind::Usize) };
+                                    emit_alu(&mut self.out, mblock_id, AluOp::Add, dst,
+                                        Operand::Reg(dst), Operand::Imm(*field * 4));
+                                    continue;
+                                }
+                                _ => unreachable!("GEP step requires an aggregate"),
                             }
-                            _ => {
-                                // must be the final step
+                        };
+                        let offset = match step {
+                            GepIndex::Const(value) => Operand::Imm(value.wrapping_mul(stride as i32)),
+                            GepIndex::Value(value) => {
+                                let offset = Reg::V(self.out.alloc_vreg());
+                                let value = self.operand(*value);
+                                emit_alu(&mut self.out, mblock_id, AluOp::Mul, offset,
+                                    value, Operand::Imm(stride as i32));
+                                Operand::Reg(offset)
                             }
-                        }
+                        };
+                        emit_alu(&mut self.out, mblock_id, AluOp::Add, dst, Operand::Reg(dst), offset);
                     }
                 }
                 InstKind::Load(value_id) => {
                     self.use_value(ir_block, *value_id);
+                    let op = if IrTy::I1 == module.values[result.unwrap().0].ty {
+                        LoadOp::ByteU
+                    } else {
+                        LoadOp::Word
+                    };
+                    let base = self.reg_of(mblock_id, *value_id);
                     self.out.blocks[block_id].emit(MOp::Load {
-                        kind: LoadOp::Word,
-                        rd: Reg::V(VReg(module.insts[inst_id.0].result.unwrap().0)),
-                        base: Reg::V(VReg(value_id.0)),
+                        kind: op,
+                        rd: Reg::V(VReg(result.unwrap().0)),
+                        base,
                         off: 0,
                     });
                 }
@@ -456,43 +501,120 @@ impl<'a> Selector<'a> {
                     };
                     let args = [self.operand(*dst), self.operand(*src), len];
                     for (i, arg) in args.into_iter().enumerate() {
-                        let rd = Reg::P(ARG_REGS[i]);
-                        match arg {
-                            Operand::Reg(src) => {
-                                self.out.blocks[mblock_id.0].emit(MOp::Copy { dst: rd, src })
-                            }
-                            Operand::Imm(imm) => {
-                                self.out.blocks[mblock_id.0].emit(MOp::Li { dst: rd, imm })
-                            }
-                        }
+                        self.out.blocks[block_id].emit(MOp::assign(Reg::P(ARG_REGS[i]), arg));
                     }
                     self.out.blocks[mblock_id.0].emit(MOp::Call {
                         callee: "memcpy".to_string(),
                     });
                     self.out.has_calls = true;
                 }
-                InstKind::Nop => {}
-                _ => todo!()
+                InstKind::Phi { incomings } => {
+                    let mut m_incoming = Vec::new();
+                    for incoming in incomings.iter() {
+                        m_incoming.push((self.block_index[&incoming.1], self.operand(incoming.0)));
+                    }
+                    self.out.blocks[block_id].phis.push(MPhi { 
+                        dst: VReg(result.unwrap().0), 
+                        incoming: m_incoming
+                    });
+                }
+                InstKind::Store { ptr, value } => {
+                    self.use_value(ir_block, *value);
+                    let op = if IrTy::I1 == module.values[value.0].ty {
+                        StoreOp::Byte
+                    } else {
+                        StoreOp::Word
+                    };
+                    let rs = self.reg_of(mblock_id, *value);
+                    let base = self.reg_of(mblock_id, *ptr);
+                    self.out.blocks[block_id].emit(MOp::Store { 
+                        kind: op, 
+                        rs,
+                        base,
+                        off: 0 
+                    });
+                }
+                InstKind::Unary { op, value } => {
+                    self.use_value(ir_block, *value);
+                    let operand = self.operand(*value);
+                    match op {
+                        UnOp::Neg => {
+                            emit_alu(
+                                &mut self.out, 
+                                mblock_id, 
+                                AluOp::Sub, 
+                                Reg::V(VReg(result.unwrap().0)), 
+                                Operand::Reg(Reg::P(ZERO)), 
+                                operand
+                            );
+                        }
+                        UnOp::Not => {
+                            let mask = if module.values[result.unwrap().0].ty == IrTy::I1 {
+                                1
+                            } else {
+                                -1
+                            };
+                            emit_alu(
+                                &mut self.out,
+                                mblock_id,
+                                AluOp::Xor,
+                                Reg::V(VReg(result.unwrap().0)),
+                                operand,
+                                Operand::Imm(mask),
+                            );
+                        }
+                    }
+                }
+                InstKind::Zext { value } => {
+                    let operand = self.operand(*value);
+                    self.out.blocks[block_id].emit(MOp::assign(
+                        Reg::V(VReg(result.unwrap().0)), 
+                        operand
+                    ));
+                }
+                InstKind::Nop => {
+                    //nothing need to do
+                }
             }
+        }
+    }
+
+    fn select_terminator(&mut self, block: BlockId) -> MTerm {
+        let from = self.block_index[&block];
+        match &self.module.blocks[block.0].terminator {
+            Terminator::Br(target) => MTerm::Jump { target: self.block_index[target] },
+            Terminator::CondBr { cond, then_branch, else_branch } => {
+                let then_bb = self.block_index[then_branch];
+                let else_bb = self.block_index[else_branch];
+                if then_bb == else_bb {
+                    MTerm::Jump { target: then_bb }
+                } else {
+                    self.use_value(block, *cond);
+                    let rs1 = self.reg_of(from, *cond);
+                    MTerm::CondBr {
+                        cond: BrOp::Ne, rs1, rs2: Reg::P(ZERO), then_bb, else_bb,
+                    }
+                }
+            }
+            Terminator::Ret(value) => {
+                if let Some(value) = value {
+                    self.use_value(block, *value);
+                    let src = self.operand(*value);
+                    self.out.blocks[from.0].emit(MOp::assign(Reg::P(ARG_REGS[0]), src));
+                }
+                MTerm::Ret
+            }
+            Terminator::Unreachable => MTerm::Unreachable,
         }
     }
 
     fn select(mut self) -> MFunction {
         let func = self.func;
-        let module = self.module;
 
         for block_id in &func.blocks {
             self.block_index
                 .insert(*block_id, MBlockId(self.out.blocks.len()));
             self.out.blocks.push(MBlock::new());
-        }
-        for block_id in &func.blocks {
-            let from = self.block_index[block_id];
-            for target in successors(&module.blocks[block_id.0].terminator) {
-                let to = self.block_index[&target];
-                self.out.blocks[from.0].succs.push(to);
-                self.out.blocks[to.0].preds.push(from);
-            }
         }
         let entry = self.block_index[&func.blocks[0]];
         for i in 0..func.params.len() {
@@ -507,9 +629,36 @@ impl<'a> Selector<'a> {
                 self.out.blocks[entry.0].emit(MOp::LoadIncomingArg { dst, index: i - 8 });
             }
         }
+        let mut globals = BTreeSet::new();
+        for block in &func.blocks {
+            let block = &self.module.blocks[block.0];
+            for value in block.insts.iter().flat_map(|i| self.module.insts[i.0].kind.operands())
+                .chain(block.terminator.operands()) {
+                if matches!(self.module.values[value.0].kind, ValueKind::Global(_)) {
+                    globals.insert(value.0);
+                }
+            }
+        }
+        for value in globals {
+            let ValueKind::Global(global) = self.module.values[value].kind else { unreachable!() };
+            self.out.blocks[entry.0].emit(MOp::La {
+                dst: Reg::V(VReg(value)),
+                sym: self.module.globals[global.0].name.trim_start_matches('@').to_string(),
+            });
+        }
         for i in 0..func.blocks.len() {
             self.select_block(i);
+            let block = func.blocks[i];
+            let from = self.block_index[&block];
+            let term = self.select_terminator(block);
+            let succs = term.successors();
+            for &to in &succs {
+                self.out.blocks[to.0].preds.push(from);
+            }
+            self.out.blocks[from.0].succs = succs;
+            self.out.blocks[from.0].term = term;
         }
+        self.out.frame.size += self.out.frame.outgoing + 52;
         self.out
     }
 }
@@ -702,4 +851,168 @@ mod tests {
         ));
         assert_eq!(f.next_vreg, 11);
     }
+
+    fn lower(src: &str) -> Module {
+        let ast = crate::frontend::parser::parse_crate(src.as_bytes()).unwrap();
+        let checked = crate::sema::check(&ast, src.as_bytes()).unwrap();
+        let mut module = crate::ir::lower::program(&ast, src.as_bytes(), checked);
+        crate::passes::optimize(&mut module);
+        module
+    }
+
+    fn function_id(module: &Module, name: &str) -> FuncId {
+        FuncId(module.funcs.iter().position(|f| f.name == name).unwrap())
+    }
+
+    #[test]
+    fn load_width_follows_result_type() {
+        for (src, expected) in [
+            ("fn f(x: &bool) -> bool { *x } fn main() {}", LoadOp::ByteU),
+            ("fn f(x: &i32) -> i32 { *x } fn main() {}", LoadOp::Word),
+            ("fn f(x: &&i32) -> &i32 { *x } fn main() {}", LoadOp::Word),
+        ] {
+            let module = lower(src);
+            let func = function(&module, function_id(&module, "@__rx.f"));
+            let loads: Vec<_> = func.blocks.iter().flat_map(|b| &b.insts)
+                .filter_map(|op| match op {
+                    MOp::Load { kind, .. } => Some(*kind),
+                    _ => None,
+                }).collect();
+            assert_eq!(loads, vec![expected], "{src}");
+        }
+    }
+
+    // 仅解释这些单块取反用例的 MIR，核对实际返回的位模式。
+    fn run_not_function(func: &MFunction, input: i32) -> i32 {
+        assert_eq!(func.blocks.len(), 1);
+        assert!(matches!(func.blocks[0].term, MTerm::Ret));
+        let mut regs = HashMap::from([
+            (Reg::P(ZERO), 0),
+            (Reg::P(ARG_REGS[0]), input),
+        ]);
+        for op in &func.blocks[0].insts {
+            let (dst, value) = match op {
+                MOp::Copy { dst, src } => (*dst, regs[src]),
+                MOp::Li { dst, imm } => (*dst, *imm),
+                MOp::AluRI { op: AluOp::Xor, rd, rs1, imm } => (*rd, regs[rs1] ^ imm),
+                _ => panic!("unexpected instruction: {op:?}"),
+            };
+            regs.insert(dst, value);
+        }
+        regs[&Reg::P(ARG_REGS[0])]
+    }
+
+    #[test]
+    fn boolean_not_flips_zero_and_one() {
+        let module = lower("fn f(x: bool) -> bool { !x } fn main() {}");
+        let func = function(&module, function_id(&module, "@__rx.f"));
+        assert_eq!(run_not_function(&func, 0), 1);
+        assert_eq!(run_not_function(&func, 1), 0);
+    }
+
+    #[test]
+    fn integer_not_flips_all_bits() {
+        for ty in ["i32", "u32"] {
+            let module = lower(&format!("fn f(x: {ty}) -> {ty} {{ !x }} fn main() {{}}"));
+            let func = function(&module, function_id(&module, "@__rx.f"));
+            for input in [0, 1, -1, i32::MIN, i32::MAX] {
+                assert_eq!(run_not_function(&func, input), !input, "{ty}: {input}");
+            }
+        }
+    }
+
+    #[test]
+    fn constant_not_materializes_operand() {
+        for (src, expected) in [
+            ("fn f() -> bool { !true } fn main() {}", 0),
+            ("fn f() -> bool { !false } fn main() {}", 1),
+            ("fn f() -> i32 { !42 } fn main() {}", -43),
+            ("fn f() -> u32 { !42u32 } fn main() {}", -43),
+        ] {
+            let module = lower(src);
+            let func = function(&module, function_id(&module, "@__rx.f"));
+            assert_eq!(run_not_function(&func, 0), expected, "{src}");
+        }
+    }
+
+    fn assert_cfg(func: &MFunction) {
+        for (index, block) in func.blocks.iter().enumerate() {
+            assert_eq!(block.succs, block.term.successors());
+            let mut expected: Vec<_> = func.blocks.iter().enumerate()
+                .filter(|(_, pred)| pred.succs.contains(&MBlockId(index)))
+                .map(|(pred, _)| MBlockId(pred)).collect();
+            let mut actual = block.preds.clone();
+            expected.sort_by_key(|block| block.0);
+            actual.sort_by_key(|block| block.0);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn returns_select_value_moves_and_separate_terms() {
+        let module = lower("fn constant() -> i32 { 42 } fn identity(x: i32) -> i32 { x } fn main() {}");
+        let constant = function(&module, function_id(&module, "@__rx.constant"));
+        assert!(matches!(constant.blocks[0].insts.as_slice(),
+            [MOp::Li { dst: Reg::P(dst), imm: 42 }] if *dst == ARG_REGS[0]));
+        let identity = function(&module, function_id(&module, "@__rx.identity"));
+        assert!(matches!(identity.blocks[0].insts.last(),
+            Some(MOp::Copy { dst: Reg::P(dst), src: Reg::V(src) })
+                if *dst == ARG_REGS[0] && *src == identity.params[0]));
+        let main = function(&module, function_id(&module, "@main"));
+        for func in [&constant, &identity, &main] {
+            assert!(matches!(func.blocks[0].term, MTerm::Ret));
+            assert_cfg(func);
+        }
+    }
+
+    #[test]
+    fn selected_branches_and_phis_work_together() {
+        let module = lower("fn choose(c: bool) -> i32 { let mut x: i32 = 10; if c { x = 20; } x } fn main() {}");
+        let mut func = function(&module, function_id(&module, "@__rx.choose"));
+        assert!(func.blocks.iter().any(|block| !block.phis.is_empty()));
+        assert!(func.blocks.iter().any(|block| matches!(block.term,
+            MTerm::CondBr { cond: BrOp::Ne, rs2: Reg::P(ZERO), .. })));
+        assert_cfg(&func);
+        let original_blocks = func.blocks.len();
+        crate::backend::phi::run(&mut func);
+        assert!(func.blocks.iter().all(|block| block.phis.is_empty()));
+        assert!(func.blocks.len() > original_blocks);
+        assert_cfg(&func);
+        assert!(func.blocks[original_blocks..].iter().all(|block|
+            !block.insts.is_empty() && matches!(block.term, MTerm::Jump { .. })));
+    }
+
+    #[test]
+    fn identical_branch_targets_have_one_cfg_edge() {
+        let mut module = lower("fn choose(c: bool) { if c {} } fn main() {}");
+        let id = function_id(&module, "@__rx.choose");
+        let branch = module.funcs[id.0].blocks.iter().copied().find(|block|
+            matches!(module.blocks[block.0].terminator, Terminator::CondBr { .. })).unwrap();
+        if let Terminator::CondBr { then_branch, else_branch, .. } =
+            &mut module.blocks[branch.0].terminator {
+            *else_branch = *then_branch;
+        }
+        let func = function(&module, id);
+        let index = module.funcs[id.0].blocks.iter().position(|block| *block == branch).unwrap();
+        assert!(matches!(func.blocks[index].term, MTerm::Jump { .. }));
+        assert_eq!(func.blocks[index].succs.len(), 1);
+        assert_cfg(&func);
+    }
+
+    #[test]
+    fn constant_condition_is_materialized_and_unreachable_is_preserved() {
+        let mut module = lower("fn choose() { if true {} } fn main() {}");
+        let id = function_id(&module, "@__rx.choose");
+        let func = function(&module, id);
+        let branch = func.blocks.iter().find(|block|
+            matches!(block.term, MTerm::CondBr { .. })).unwrap();
+        assert!(matches!(branch.insts.last(), Some(MOp::Li { imm: 1, .. })));
+        let entry = module.funcs[id.0].blocks[0];
+        module.blocks[entry.0].terminator = Terminator::Unreachable;
+        let func = function(&module, id);
+        assert!(matches!(func.blocks[0].term, MTerm::Unreachable));
+        assert!(func.blocks[0].succs.is_empty());
+        assert_cfg(&func);
+    }
+
 }

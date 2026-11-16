@@ -49,12 +49,8 @@ pub enum MOp {
     AluRI { op: AluOp, rd: Reg, rs1: Reg, imm: i32 },
     Load { kind: LoadOp, rd: Reg, base: Reg, off: i32 },
     Store { kind: StoreOp, rs: Reg, base: Reg, off: i32 },
-    CondBr { cond: BrOp, rs1: Reg, rs2: Reg, then_bb: MBlockId, else_bb: MBlockId },
-    Jump { target: MBlockId },
-    Jalr { rd: Option<Reg>, base: Reg, off: i32 },
     /// 隐式 def 是全部 caller-saved；实参由紧邻的 `Copy` 写进 `a0..a7`。
     Call { callee: String },
-    Ret,
     /// 伪指令：分配后同色省略，异色落地成 `addi`。立即数一律走 `Li`，`src` 恒为寄存器。
     Copy { dst: Reg, src: Reg },
     /// 伪指令：发射时展开成 `lui` + `addi`。
@@ -64,7 +60,43 @@ pub enum MOp {
     AddrOfSlot { dst: Reg, slot: VReg },
     LoadIncomingArg { dst: Reg, index: usize },
     StoreOutgoingArg { src: Reg, index: usize },
+}
+
+/// 块的唯一终结指令；普通指令与 phi 复制保存在 MBlock.insts。
+#[derive(Clone, Debug)]
+pub enum MTerm {
+    CondBr { cond: BrOp, rs1: Reg, rs2: Reg, then_bb: MBlockId, else_bb: MBlockId },
+    Jump { target: MBlockId },
+    Ret,
     Unreachable,
+}
+
+impl MTerm {
+    pub fn successors(&self) -> Vec<MBlockId> {
+        match self {
+            Self::Jump { target } => vec![*target],
+            Self::CondBr { then_bb, else_bb, .. } if then_bb != else_bb => {
+                vec![*then_bb, *else_bb]
+            }
+            Self::CondBr { then_bb, .. } => vec![*then_bb],
+            Self::Ret | Self::Unreachable => Vec::new(),
+        }
+    }
+
+    /// 终结指令无 def；条件分支读取两个显式寄存器。
+    pub fn for_each_use_def(&self, mut use_: impl FnMut(Reg), _def: impl FnMut(Reg)) {
+        if let Self::CondBr { rs1, rs2, .. } = self {
+            use_(*rs1);
+            use_(*rs2);
+        }
+    }
+
+    pub fn for_each_reg_mut(&mut self, mut f: impl FnMut(RegRole, &mut Reg)) {
+        if let Self::CondBr { rs1, rs2, .. } = self {
+            f(RegRole::Use, rs1);
+            f(RegRole::Use, rs2);
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -113,6 +145,7 @@ pub enum BrOp {
 pub struct MBlock {
     pub phis: Vec<MPhi>,
     pub insts: Vec<MOp>,
+    pub term: MTerm,
     pub preds: Vec<MBlockId>,
     pub succs: Vec<MBlockId>,
 }
@@ -122,6 +155,7 @@ impl MBlock {
         MBlock { 
             phis: Vec::new(), 
             insts: Vec::new(), 
+            term: MTerm::Unreachable,
             preds: Vec::new(), 
             succs: Vec::new(), 
         }
@@ -154,6 +188,7 @@ impl MFunction {
 
 #[derive(Copy, Clone, Debug)]
 pub struct StackSlot {
+    /// 相对 alloca 区起点；实际地址为 sp + frame.outgoing + 52 + offset。
     pub offset: u32,
     pub size: u32,
 }
@@ -161,14 +196,29 @@ pub struct StackSlot {
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
     pub alloca: HashMap<VReg, StackSlot>,
-    pub spill: HashMap<VReg, i32>,
+    /// 相对调整后 sp 的字节偏移。
+    pub spill: HashMap<VReg, u32>,
     pub callee_saved: Vec<PReg>,
-    pub save_ra: bool,
+    /// select 中先累计 alloca 区大小，结束时加入区域前缀；分配后追加 spill，定帧后 16 对齐。
     pub size: u32,
+    /// 本函数所有调用中最大的栈实参区字节数。
+    pub outgoing: u32,
 }
 
 impl MOp {
-    /// 枚举本条指令读写的寄存器（隐式寄存器也算）。活跃性、干涉图与 spill 重写都走这里。
+    pub fn assign(dst: Reg, src: Operand) -> Self {
+        match src {
+            Operand::Imm(imm) => Self::Li {
+                dst,
+                imm,
+            },
+            Operand::Reg(src) => Self::Copy {
+                dst,
+                src,
+            }
+        }
+    }
+    /// 枚举本条指令读写的寄存器（隐式寄存器也算）。use表示会在这条指令中使用， def表示该寄存器在这条指令执行后会被修改（因此不单单是定义，call的caller-saved也属于def)
     pub fn for_each_use_def(&self, mut use_: impl FnMut(Reg), mut def: impl FnMut(Reg)) {
         use MOp::*;
         match self {
@@ -188,23 +238,6 @@ impl MOp {
             Store { rs, base, .. } => {
                 use_(*rs);
                 use_(*base);
-            }
-            CondBr { rs1, rs2, .. } => {
-                use_(*rs1);
-                use_(*rs2);
-            }
-            Jump { .. } | Ret | Unreachable => {}
-            Jalr { rd, base, .. } => {
-                use_(*base);
-                match rd {
-                    Some(Reg::P(reg)) if *reg == abi::RA => {
-                        for &r in &abi::CALLER_SAVED {
-                            def(Reg::P(r));
-                        }
-                    }
-                    Some(reg) => def(*reg),
-                    None => {}
-                }
             }
             Call { .. } => {
                 for &r in &abi::CALLER_SAVED {
@@ -251,17 +284,6 @@ impl MOp {
             Store { kind: _, rs, base, off: _ } => {
                 f(RegRole::Use, rs);
                 f(RegRole::Use, base);
-            }
-            CondBr { cond: _, rs1, rs2, then_bb: _, else_bb: _ } => {
-                f(RegRole::Use, rs1);
-                f(RegRole::Use, rs2);
-            }
-            Jump { target: _ } | Ret | Unreachable => {}
-            Jalr { rd, base, off: _ } => {
-                f(RegRole::Use, base);
-                if let Some(reg) = rd {
-                    f(RegRole::Def, reg);
-                }
             }
             Call { callee: _ } => {}
             Copy { dst, src } => {
@@ -318,14 +340,6 @@ mod tests {
     }
 
     #[test]
-    fn indirect_call_through_ra_clobbers_like_a_call() {
-        let op = MOp::Jalr { rd: Some(Reg::P(abi::RA)), base: Reg::V(VReg(3)), off: 0 };
-        let (uses, defs) = uses_defs(&op);
-        assert_eq!(uses, vec![Reg::V(VReg(3))]);
-        assert_eq!(defs.len(), abi::CALLER_SAVED.len());
-    }
-
-    #[test]
     fn stack_arg_store_reads_sp_and_source() {
         let op = MOp::StoreOutgoingArg { src: Reg::V(VReg(4)), index: 2 };
         let (uses, defs) = uses_defs(&op);
@@ -352,35 +366,15 @@ mod tests {
         let mut store = MOp::Store { kind: StoreOp::Word, rs: r(1), base: r(2), off: 0 };
         assert_eq!(roles(&mut store), vec![(RegRole::Use, r(1)), (RegRole::Use, r(2))]);
 
-        let mut br = MOp::CondBr {
-            cond: BrOp::Eq,
-            rs1: r(1),
-            rs2: r(2),
-            then_bb: MBlockId(3),
-            else_bb: MBlockId(4),
-        };
-        assert_eq!(roles(&mut br), vec![(RegRole::Use, r(1)), (RegRole::Use, r(2))]);
 
         let mut copy = MOp::Copy { dst: r(1), src: r(2) };
         assert_eq!(roles(&mut copy), vec![(RegRole::Use, r(2)), (RegRole::Def, r(1))]);
-
-        let mut jalr = MOp::Jalr { rd: Some(r(1)), base: r(2), off: 0 };
-        assert_eq!(roles(&mut jalr), vec![(RegRole::Use, r(2)), (RegRole::Def, r(1))]);
-
-        let mut jalr_none = MOp::Jalr { rd: None, base: r(2), off: 0 };
-        assert_eq!(roles(&mut jalr_none), vec![(RegRole::Use, r(2))]);
     }
 
     #[test]
     fn mut_visitor_skips_implicit_operands() {
         let mut call = MOp::Call { callee: "f".into() };
         assert!(roles(&mut call).is_empty());
-
-        let mut jalr = MOp::Jalr { rd: Some(Reg::P(abi::RA)), base: Reg::V(VReg(3)), off: 0 };
-        assert_eq!(
-            roles(&mut jalr),
-            vec![(RegRole::Use, Reg::V(VReg(3))), (RegRole::Def, Reg::P(abi::RA))]
-        );
 
         let mut addr = MOp::AddrOfSlot { dst: Reg::V(VReg(1)), slot: VReg(9) };
         assert_eq!(roles(&mut addr), vec![(RegRole::Def, Reg::V(VReg(1)))]);
@@ -403,32 +397,7 @@ mod tests {
             (MOp::AluRI { op: AluOp::Add, rd: r(0), rs1: r(1), imm: 1 }, vec![], vec![]),
             (MOp::Load { kind: LoadOp::Word, rd: r(0), base: r(1), off: 0 }, vec![], vec![]),
             (MOp::Store { kind: StoreOp::Word, rs: r(0), base: r(1), off: 0 }, vec![], vec![]),
-            (
-                MOp::CondBr {
-                    cond: BrOp::Eq,
-                    rs1: r(0),
-                    rs2: r(1),
-                    then_bb: MBlockId(0),
-                    else_bb: MBlockId(1),
-                },
-                vec![],
-                vec![],
-            ),
-            (MOp::Jump { target: MBlockId(0) }, vec![], vec![]),
-            (MOp::Jalr { rd: None, base: r(0), off: 0 }, vec![], vec![]),
-            (MOp::Jalr { rd: Some(r(0)), base: r(1), off: 0 }, vec![], vec![]),
-            (
-                MOp::Jalr { rd: Some(p(abi::RA.0)), base: r(0), off: 0 },
-                vec![],
-                abi::CALLER_SAVED
-                    .iter()
-                    .copied()
-                    .filter(|&x| x != abi::RA)
-                    .map(Reg::P)
-                    .collect(),
-            ),
             (MOp::Call { callee: "f".into() }, vec![], caller_saved()),
-            (MOp::Ret, vec![], vec![]),
             (MOp::Copy { dst: r(0), src: r(1) }, vec![], vec![]),
             (MOp::Copy { dst: p(0), src: r(1) }, vec![], vec![]),
             (MOp::Li { dst: r(0), imm: 1 }, vec![], vec![]),
@@ -436,7 +405,6 @@ mod tests {
             (MOp::AddrOfSlot { dst: r(0), slot: VReg(1) }, vec![p(abi::SP.0)], vec![]),
             (MOp::LoadIncomingArg { dst: r(0), index: 0 }, vec![p(abi::SP.0)], vec![]),
             (MOp::StoreOutgoingArg { src: r(0), index: 0 }, vec![p(abi::SP.0)], vec![]),
-            (MOp::Unreachable, vec![], vec![]),
         ];
 
         for (mut op, mut implicit_uses, mut implicit_defs) in cases {
@@ -490,4 +458,37 @@ mod tests {
             _ => unreachable!(),
         }
     }
+    #[test]
+    fn terminators_report_uses_support_rewriting_and_deduplicate_successors() {
+        let r = |index| Reg::V(VReg(index));
+        let terms = [
+            MTerm::CondBr { cond: BrOp::Eq, rs1: r(0), rs2: r(1),
+                then_bb: MBlockId(2), else_bb: MBlockId(3) },
+            MTerm::Jump { target: MBlockId(2) }, MTerm::Ret, MTerm::Unreachable,
+        ];
+        for mut term in terms {
+            let (mut uses, mut defs) = (Vec::new(), Vec::new());
+            term.for_each_use_def(|reg| uses.push(reg), |reg| defs.push(reg));
+            assert!(defs.is_empty());
+            let mut visited = Vec::new();
+            term.for_each_reg_mut(|role, reg| {
+                assert_eq!(role, RegRole::Use);
+                visited.push(*reg);
+                if let Reg::V(v) = reg { *reg = Reg::P(PReg(v.0 + 10)); }
+            });
+            assert_eq!(visited, uses);
+            if let MTerm::CondBr { rs1, rs2, .. } = term {
+                assert_eq!(uses, vec![r(0), r(1)]);
+                assert_eq!((rs1, rs2), (Reg::P(PReg(10)), Reg::P(PReg(11))));
+                assert_eq!(term.successors(), vec![MBlockId(2), MBlockId(3)]);
+            } else {
+                assert!(uses.is_empty());
+            }
+        }
+        let term = MTerm::CondBr { cond: BrOp::Eq, rs1: r(0), rs2: r(1),
+            then_bb: MBlockId(2), else_bb: MBlockId(2) };
+        assert_eq!(term.successors(), vec![MBlockId(2)]);
+        assert!(matches!(MBlock::new().term, MTerm::Unreachable));
+    }
+
 }

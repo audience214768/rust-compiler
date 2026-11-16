@@ -9,6 +9,9 @@ pub mod phi;
 pub mod regalloc;
 pub mod select;
 
+#[cfg(test)]
+mod tests;
+
 use crate::ir::{FuncId, Module};
 use mach::MFunction;
 

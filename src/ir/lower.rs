@@ -600,7 +600,7 @@ impl<'a> LowerCtx<'a> {
                 let ty_id = self.tables.exprs[inner.0].ty_id.unwrap();
                 if TyKind::Bool == self.module.tys.kind_of(ty_id) && self.module.tys.kind_of(self.tables.exprs[expr_id.0].ty_id.unwrap()) != TyKind::Bool {
                     value_id = self.emit_value(
-                        InstKind::Zext { val: value_id },
+                        InstKind::Zext { value: value_id },
                         IrTy::of(&self.module.tys, self.tables.exprs[expr_id.0].ty_id.unwrap()),
                         self.ast.exprs[expr_id.0].span
                     );
