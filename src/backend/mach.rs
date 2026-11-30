@@ -49,8 +49,8 @@ pub enum MOp {
     AluRI { op: AluOp, rd: Reg, rs1: Reg, imm: i32 },
     Load { kind: LoadOp, rd: Reg, base: Reg, off: i32 },
     Store { kind: StoreOp, rs: Reg, base: Reg, off: i32 },
-    /// 隐式 def 是全部 caller-saved；实参由紧邻的 `Copy` 写进 `a0..a7`。
-    Call { callee: String },
+    /// `reg_args` 在 0..=8 内；隐式 use 是前 reg_args 个参数寄存器，def 是全部 caller-saved。
+    Call { callee: String, reg_args: usize },
     /// 伪指令：分配后同色省略，异色落地成 `addi`。立即数一律走 `Li`，`src` 恒为寄存器。
     Copy { dst: Reg, src: Reg },
     /// 伪指令：发射时展开成 `lui` + `addi`。
@@ -67,7 +67,8 @@ pub enum MOp {
 pub enum MTerm {
     CondBr { cond: BrOp, rs1: Reg, rs2: Reg, then_bb: MBlockId, else_bb: MBlockId },
     Jump { target: MBlockId },
-    Ret,
+    /// `has_value` 为 true 时隐式读取 a0；聚合通过 sret 返回，记为 false。
+    Ret { has_value: bool },
     Unreachable,
 }
 
@@ -79,18 +80,23 @@ impl MTerm {
                 vec![*then_bb, *else_bb]
             }
             Self::CondBr { then_bb, .. } => vec![*then_bb],
-            Self::Ret | Self::Unreachable => Vec::new(),
+            Self::Ret { .. } | Self::Unreachable => Vec::new(),
         }
     }
 
-    /// 终结指令无 def；条件分支读取两个显式寄存器。
+    /// 终结指令无 def；条件分支读取显式寄存器，有值返回隐式读取 a0。
     pub fn for_each_use_def(&self, mut use_: impl FnMut(Reg), _def: impl FnMut(Reg)) {
-        if let Self::CondBr { rs1, rs2, .. } = self {
-            use_(*rs1);
-            use_(*rs2);
+        match self {
+            Self::CondBr { rs1, rs2, .. } => {
+                use_(*rs1);
+                use_(*rs2);
+            }
+            Self::Ret { has_value: true } => use_(Reg::P(abi::ARG_REGS[0])),
+            _ => {}
         }
     }
 
+    /// 只遍历显式寄存器；Ret 隐式读取的 a0 不参与改写。
     pub fn for_each_reg_mut(&mut self, mut f: impl FnMut(RegRole, &mut Reg)) {
         if let Self::CondBr { rs1, rs2, .. } = self {
             f(RegRole::Use, rs1);
@@ -178,7 +184,6 @@ pub struct MFunction {
 }
 
 impl MFunction {
-    /// 临时 vreg 从 `next_vreg` 起，与 IR 的 `ValueId` 区间隔开。
     pub fn alloc_vreg(&mut self) -> VReg {
         let v = VReg(self.next_vreg);
         self.next_vreg += 1;
@@ -239,7 +244,10 @@ impl MOp {
                 use_(*rs);
                 use_(*base);
             }
-            Call { .. } => {
+            Call { reg_args, .. } => {
+                for &r in &abi::ARG_REGS[..*reg_args] {
+                    use_(Reg::P(r));
+                }
                 for &r in &abi::CALLER_SAVED {
                     def(Reg::P(r));
                 }
@@ -264,7 +272,7 @@ impl MOp {
         }
     }
 
-    /// 可变地枚举显式寄存器操作数；隐式物理寄存器不出现，只读请用 `for_each_use_def`。
+    //可变枚举寄存器，方便寄存器分配时进行指令改写。
     pub fn for_each_reg_mut(&mut self, mut f: impl FnMut(RegRole, &mut Reg)) {
         use MOp::*;
         match self {
@@ -285,7 +293,7 @@ impl MOp {
                 f(RegRole::Use, rs);
                 f(RegRole::Use, base);
             }
-            Call { callee: _ } => {}
+            Call { .. } => {}
             Copy { dst, src } => {
                 f(RegRole::Use, src);
                 f(RegRole::Def, dst);
@@ -332,11 +340,27 @@ mod tests {
     }
 
     #[test]
-    fn call_defines_every_caller_saved_register() {
-        let (uses, defs) = uses_defs(&MOp::Call { callee: "f".into() });
-        assert!(uses.is_empty());
+    fn call_reads_only_argument_registers_and_defines_every_caller_saved_register() {
         let expected: Vec<Reg> = abi::CALLER_SAVED.iter().map(|&r| Reg::P(r)).collect();
-        assert_eq!(defs, expected);
+        for reg_args in 0..=abi::ARG_REGS.len() {
+            let (uses, defs) = uses_defs(&MOp::Call { callee: "f".into(), reg_args });
+            let args: Vec<_> = abi::ARG_REGS[..reg_args].iter().copied().map(Reg::P).collect();
+            assert_eq!(uses, args);
+            assert_eq!(defs, expected);
+        }
+    }
+
+    #[test]
+    fn returns_read_a0_only_for_value_returns() {
+        for has_value in [false, true] {
+            let mut term = MTerm::Ret { has_value };
+            let (mut uses, mut defs) = (Vec::new(), Vec::new());
+            term.for_each_use_def(|reg| uses.push(reg), |reg| defs.push(reg));
+            assert_eq!(uses, if has_value { vec![Reg::P(abi::ARG_REGS[0])] } else { vec![] });
+            assert!(defs.is_empty());
+            assert!(term.successors().is_empty());
+            term.for_each_reg_mut(|_, _| panic!("return has no explicit operands"));
+        }
     }
 
     #[test]
@@ -373,7 +397,7 @@ mod tests {
 
     #[test]
     fn mut_visitor_skips_implicit_operands() {
-        let mut call = MOp::Call { callee: "f".into() };
+        let mut call = MOp::Call { callee: "f".into(), reg_args: 3 };
         assert!(roles(&mut call).is_empty());
 
         let mut addr = MOp::AddrOfSlot { dst: Reg::V(VReg(1)), slot: VReg(9) };
@@ -397,7 +421,7 @@ mod tests {
             (MOp::AluRI { op: AluOp::Add, rd: r(0), rs1: r(1), imm: 1 }, vec![], vec![]),
             (MOp::Load { kind: LoadOp::Word, rd: r(0), base: r(1), off: 0 }, vec![], vec![]),
             (MOp::Store { kind: StoreOp::Word, rs: r(0), base: r(1), off: 0 }, vec![], vec![]),
-            (MOp::Call { callee: "f".into() }, vec![], caller_saved()),
+            (MOp::Call { callee: "f".into(), reg_args: 3 }, vec![p(10), p(11), p(12)], caller_saved()),
             (MOp::Copy { dst: r(0), src: r(1) }, vec![], vec![]),
             (MOp::Copy { dst: p(0), src: r(1) }, vec![], vec![]),
             (MOp::Li { dst: r(0), imm: 1 }, vec![], vec![]),
@@ -464,7 +488,7 @@ mod tests {
         let terms = [
             MTerm::CondBr { cond: BrOp::Eq, rs1: r(0), rs2: r(1),
                 then_bb: MBlockId(2), else_bb: MBlockId(3) },
-            MTerm::Jump { target: MBlockId(2) }, MTerm::Ret, MTerm::Unreachable,
+            MTerm::Jump { target: MBlockId(2) }, MTerm::Ret { has_value: false }, MTerm::Unreachable,
         ];
         for mut term in terms {
             let (mut uses, mut defs) = (Vec::new(), Vec::new());

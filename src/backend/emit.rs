@@ -124,7 +124,7 @@ fn emit_inst(inst: &MOp, frame: &Frame, out: &mut String) {
             assert!(fits_imm12(*off), "unlegalized store offset");
             out.push_str(&format!("    {op} {}, {off}({})\n", reg_name(*rs), reg_name(*base)));
         }
-        MOp::Call { callee } => {
+        MOp::Call { callee, .. } => {
             let callee = abi::sym(callee);
             out.push_str(&format!("    lui ra, %hi({callee})\n    jalr ra, %lo({callee})(ra)\n"));
         }
@@ -176,7 +176,7 @@ fn emit_block(func: &MFunction, block_id: usize, out: &mut String) {
         MTerm::Jump { target } => {
             out.push_str(&format!("    jal zero, {}\n", block_label(&func.name, target.0)));
         }
-        MTerm::Ret => {
+        MTerm::Ret { .. } => {
             emit_saved(func, true, out);
             emit_stack_addr("sp", func.frame.size as i32, out);
             out.push_str("    jalr zero, 0(ra)\n");

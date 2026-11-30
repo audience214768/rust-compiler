@@ -23,7 +23,7 @@
 
 **M0 已完成**：driver 的 `codegen` / `optimization` 分派、`config.mk` 的重定向（`> {output}`）、空后端发 `.text`；harness 能走到后端并产出 `program.s`。
 
-**M1 当前实现**：
+**M1 基线（`a1f8f64`）**：
 
 | 文件 | 当前职责与状态 |
 |---|---|
@@ -34,7 +34,7 @@
 | `frame.rs` | 汇总槽位边界，最终 `size` 向上取整到 16；固定 52 字节保存区已包含 `ra` |
 | `emit.rs` | 全部 `MOp` / `MTerm`、序言／尾声、大偏移栈操作、局部标签与 `.rodata` 格式串发射已接通 |
 
-**MIR 调用约定**：移除未被选择器使用的 `MOp::Jalr` 及其访问／发射分支；调用使用 `MOp::Call`，返回使用 `MTerm::Ret`，汇编 `jalr` 由两者展开。删除该变体的专用测试，保留直接调用、返回和寄存器访问一致性覆盖。
+**MIR 调用约定**：调用使用 `MOp::Call { callee, reg_args }`，隐式 use 实际使用的前 0–8 个参数寄存器、def 全部 caller-saved；普通调用按 IR 实参数计数（含 sret），`memcpy` 固定为 3。返回使用 `MTerm::Ret { has_value }`，仅有值返回隐式 use `a0`，void／sret 返回不读取；隐式操作数只由只读接口枚举。汇编 `jalr` 由 Call／Ret 展开，不单独设置 MIR 变体。
 
 **布局约定**：保留 alloca 相对偏移方案。`StackSlot.offset` 从 alloca 区的 0 开始；实际地址为 `sp + frame.outgoing + 52 + offset`。`Frame.spill` 直接记录相对 `sp` 的偏移。选择阶段用 `frame.size` 累计 alloca 大小，结束时加调用区与保存区；分配阶段先补齐到 4，再追加 spill；定帧阶段补齐到 16。不再保留可由 `has_calls` 推导的 `save_ra`。
 
@@ -44,6 +44,7 @@
 
 | 修补内容 | 回归测试／对应官方测试点 |
 |---|---|
+| Call 缺少参数寄存器 use、Ret 缺少返回值 a0 use，影响后续活跃性分析 | mach 的调用／返回 use-def 测试；select 的 `calls_record_only_register_arguments`、`aggregate_calls_count_sret_and_memcpy_arguments_but_return_void`；对应 `calls-recursion-and-abi` / `structs-and-fields` |
 | 全局字节串缺少行尾换行，后续标签拼入 `.byte`；删除不稳定且未使用的 `Pattern` 导入 | `multiple_runtime_globals_keep_labels_and_terminators_separate`；`builtin-io` 两份官方用例与手写 M1 程序 |
 | Call 返回值复制位置错误、void 结果被 unwrap、常量栈实参与全局格式串未材料化 | `calls_preserve_live_values_and_pass_twelve_arguments`；`calls-recursion-and-abi` / `builtin-io` |
 | GEP 首下标、字段填充、动态下标和大立即数计算错误 | `padded_fields_and_aggregate_copies_keep_their_addresses`、`nested_array_dynamic_indices_update_the_address`、`vec_fields_growth_and_dynamic_data_offsets_are_correct`；`structs-and-fields` / `vec-operations` |
@@ -55,9 +56,15 @@
 
 **发射回归**：7 项指令单测覆盖立即数、栈操作、保存槽、分支、调用与非法 MIR；新增 3 项全局测试覆盖多对象分隔与 NUL、全部 256 种字节和可见性、空全局表。手写 `/tmp/rxcheck/global/m1.rx` 包含算术、局部变量、分支和三个 I/O 内建，自写汇编在 REIMU 的两个分支输入均输出正确；同一汇编通过 Clang 23.1.1 汇编检查，LLVM 22 尚未本机验证。
 
-**本次验证结果**：`cargo test --quiet` 为 **143/143**；`make test STAGE=codegen`（含重新构建）为 **60/60，115/115 组 io**。官方运行产物在 `target/tests/run-1z2wefsk/`，汇总日志为 `/tmp/rxcheck/global/codegen.log`。构建仍有现存前端／IR 告警，测试解释器还有删除旧变体后遗留的不可达通配分支告警。
+**M1 验证结果**：`cargo test --quiet` 为 **143/143**；`make test STAGE=codegen`（含重新构建）为 **60/60，115/115 组 io**。官方运行产物在 `target/tests/run-1z2wefsk/`，汇总日志为 `/tmp/rxcheck/global/codegen.log`。构建仍有现存前端／IR 告警，测试解释器还有删除旧变体后遗留的不可达通配分支告警。
+
+**Call/Ret 补充验证**：隔离副本的 mach／select／phi／emit 测试 **47/47**，覆盖参数寄存器计数、sret、memcpy 和返回值 use。
+
+**M4 当前进度**：后端用 23 色着色一次。普通指令和条件分支的 spill 源用 `t0/t1` 加载，同值共享一次加载，spill 目标用 `t2` 写回。其余虚拟寄存器按着色结果写回，再统计 callee-saved。栈槽按 4 字节对齐，大偏移在定帧阶段展开。回归点包括 `spill_reloads_both_conditional_branch_operands`（`loop-state-merges`）和 `spill_slots_align_and_large_offsets_expand_at_frame_finish`（`comprehensive-large-frame`）。全量单测 152/152，官方 CodeGen 60/60、115/115 组 io。
 
 **后续任务**：推进选择折叠、图着色寄存器分配与复制合并；条件分支当前统一发长形式，按距离缩短留待后续优化。保持 CodeGen 60/60 与 115 组 io 不回退，AI 单次生成限制仍按 §4.2 执行。
+
+**23 色性能基线**：官方 Optimization 13/13、39/39 组 io。REIMU 周期数报告保存在本地 `target/tests/run-0581jlkj/optimization-cycles.json`，供后续比较重着色策略。
 
 **M1 出口判据**：一段手写程序（算术 + 局部变量 + 分支 + `get_i32` / `println_i32`，无 phi、无用户自定义函数、无 >8 参数）经 `--stage=codegen` 产出 `.s`，REIMU 跑出的 stdout 与预期逐字节相符；`cargo build` 不新增告警。
 
@@ -99,7 +106,7 @@
 | M1 | `Selector` 直线下降 + 直接调用 + MIR + 发射器 + 全局数据 + 栈槽基线 | 手写小程序走 REIMU（stdout 逐字节） | ✅；官方 CodeGen 同时通过 60/60 × 115 io |
 | M2 | 六张预处理表 + 折叠 + 剩余 IR 形状 + 栈实参 / Memcpy / ABI 边角 | `integer-arithmetic`、`calls-recursion-and-abi` | |
 | M3 | phi 消除 + 临界边 + 并行复制（边拆分块、复制临时 vreg） | `loops-and-jumps`、`loop-state-merges` + 单测 | phi 单测完成；REIMU 回归待后续模块落地 |
-| M4 | 活跃性 + 图着色 + spill（`Liveness`、干涉图、溢出表；替换栈槽基线） | 全量 `STAGE=codegen` 不回退 | |
+| M4 | 活跃性 + 图着色 + spill（替换栈槽基线） | 全量 `STAGE=codegen` 不回退 | 23 色单轮版通过 60/60 用例和 115/115 组 io |
 | M5 | coalescing + 大偏移 / 分支范围合法化 | 全量 + `comprehensive-large-frame` | |
 | M6 | 全量回归 + 文档收尾 | 60/60 × 115 io | |
 

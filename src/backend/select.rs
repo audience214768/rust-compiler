@@ -21,15 +21,10 @@ struct Selector<'a> {
 
     /// IR 块 → MIR 块号（`out.blocks` 的下标）。
     block_index: HashMap<BlockId, MBlockId>,
-    /// 按 `ValueId` 下标；指令结果与参数（参数记 entry）。
-    def_block: Vec<Option<BlockId>>,
-    /// 指令、终结指令、phi incoming 的总使用数。
-    use_count: Vec<u32>,
-    /// 值出现在某个 phi 的 incoming 里。
     phi_used: Vec<bool>,
-    /// 有定义块之外的使用（phi incoming 记在前驱块）。
     outside: Vec<bool>,
-
+    def_block: Vec<Option<BlockId>>,
+    use_count: Vec<u32>,
     /// 正在构建的 MIR。
     out: MFunction,
     /// 定义已经发出的 IR 值。
@@ -414,6 +409,7 @@ impl<'a> Selector<'a> {
                     let name = &self.module.funcs[callee.0].name;
                     self.out.blocks[mblock_id.0].emit(MOp::Call {
                         callee: name.strip_prefix('@').unwrap_or(name).to_string(),
+                        reg_args: args.len().min(ARG_REGS.len()),
                     });
                     if let Some(result) = result {
                         self.out.blocks[mblock_id.0].emit(MOp::Copy {
@@ -505,6 +501,7 @@ impl<'a> Selector<'a> {
                     }
                     self.out.blocks[mblock_id.0].emit(MOp::Call {
                         callee: "memcpy".to_string(),
+                        reg_args: args.len(),
                     });
                     self.out.has_calls = true;
                 }
@@ -602,7 +599,7 @@ impl<'a> Selector<'a> {
                     let src = self.operand(*value);
                     self.out.blocks[from.0].emit(MOp::assign(Reg::P(ARG_REGS[0]), src));
                 }
-                MTerm::Ret
+                MTerm::Ret { has_value: value.is_some() }
             }
             Terminator::Unreachable => MTerm::Unreachable,
         }
@@ -612,6 +609,11 @@ impl<'a> Selector<'a> {
         let func = self.func;
 
         for block_id in &func.blocks {
+            for inst_id in &self.module.blocks[block_id.0].insts {
+                if let Some(result) = self.module.insts[inst_id.0].result {
+                    self.def_block[result.0] = Some(*block_id);
+                }
+            }
             self.block_index
                 .insert(*block_id, MBlockId(self.out.blocks.len()));
             self.out.blocks.push(MBlock::new());
@@ -865,6 +867,44 @@ mod tests {
     }
 
     #[test]
+    fn calls_record_only_register_arguments() {
+        for count in [0, 1, 8, 12] {
+            let params = (0..count).map(|i| format!("x{i}: i32")).collect::<Vec<_>>().join(", ");
+            let args = (0..count).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+            let module = lower(&format!("fn f({params}) {{}} fn main() {{ f({args}); }}"));
+            let func = function(&module, function_id(&module, "@__rx.main"));
+            let calls: Vec<_> = func.blocks.iter().flat_map(|b| &b.insts).filter_map(|op| {
+                if let MOp::Call { callee, reg_args } = op {
+                    Some((callee.as_str(), *reg_args))
+                } else { None }
+            }).collect();
+            assert_eq!(calls, vec![("__rx.f", count.min(ARG_REGS.len()))]);
+        }
+    }
+
+    #[test]
+    fn aggregate_calls_count_sret_and_memcpy_arguments_but_return_void() {
+        let module = lower("struct S { x: i32 } fn make() -> S { S { x: 1 } }
+            fn sink(s: S) {} fn main() { let s = make(); sink(s); }");
+        let main = function(&module, function_id(&module, "@__rx.main"));
+        let make = function(&module, function_id(&module, "@__rx.make"));
+        let sink = function(&module, function_id(&module, "@__rx.sink"));
+        let calls: Vec<_> = main.blocks.iter().flat_map(|b| &b.insts).filter_map(|op| {
+            if let MOp::Call { callee, reg_args } = op {
+                Some((callee.as_str(), *reg_args))
+            } else { None }
+        }).collect();
+        assert!(calls.contains(&("__rx.make", 1)));
+        assert!(calls.contains(&("__rx.sink", 1)));
+        assert!(sink.blocks.iter().flat_map(|b| &b.insts).any(|op|
+            matches!(op, MOp::Call { callee, reg_args: 3 } if callee == "memcpy")));
+        for func in [&main, &make, &sink] {
+            assert!(func.blocks.iter().any(|b| matches!(b.term, MTerm::Ret { has_value: false })));
+            assert!(!func.blocks.iter().any(|b| matches!(b.term, MTerm::Ret { has_value: true })));
+        }
+    }
+
+    #[test]
     fn load_width_follows_result_type() {
         for (src, expected) in [
             ("fn f(x: &bool) -> bool { *x } fn main() {}", LoadOp::ByteU),
@@ -885,7 +925,7 @@ mod tests {
     // 仅解释这些单块取反用例的 MIR，核对实际返回的位模式。
     fn run_not_function(func: &MFunction, input: i32) -> i32 {
         assert_eq!(func.blocks.len(), 1);
-        assert!(matches!(func.blocks[0].term, MTerm::Ret));
+        assert!(matches!(func.blocks[0].term, MTerm::Ret { has_value: true }));
         let mut regs = HashMap::from([
             (Reg::P(ZERO), 0),
             (Reg::P(ARG_REGS[0]), input),
@@ -960,7 +1000,7 @@ mod tests {
                 if *dst == ARG_REGS[0] && *src == identity.params[0]));
         let main = function(&module, function_id(&module, "@main"));
         for func in [&constant, &identity, &main] {
-            assert!(matches!(func.blocks[0].term, MTerm::Ret));
+            assert!(matches!(func.blocks[0].term, MTerm::Ret { has_value: true }));
             assert_cfg(func);
         }
     }

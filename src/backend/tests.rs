@@ -155,7 +155,7 @@ impl Machine {
                         let value = self.read(self.regs[abi::SP.0] as u32 + f.frame.size + 4 * *index as u32, 4);
                         self.set(*dst, value);
                     }
-                    MOp::Call { callee } => {
+                    MOp::Call { callee, .. } => {
                         self.call(functions, callee);
                         for p in abi::CALLER_SAVED {
                             if p != abi::ARG_REGS[0] { self.regs[p.0] = 0x12345678; }
@@ -175,7 +175,7 @@ impl Machine {
                     };
                     block = if yes { then_bb.0 } else { else_bb.0 };
                 }
-                MTerm::Ret => break,
+                MTerm::Ret { .. } => break,
                 MTerm::Unreachable => panic!("executed unreachable in {name}"),
             }
         }

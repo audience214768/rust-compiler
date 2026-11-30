@@ -5,7 +5,7 @@ fn p(index: usize) -> Reg { Reg::P(PReg(index)) }
 
 fn function() -> MFunction {
     let mut block = MBlock::new();
-    block.term = MTerm::Ret;
+    block.term = MTerm::Ret { has_value: false };
     MFunction {
         name: "test".into(), blocks: vec![block], params: vec![], next_vreg: 0,
         frame: Frame { size: 64, ..Frame::default() }, has_calls: false,
@@ -104,7 +104,7 @@ fn conditions_branch_locally_before_jumping_to_cfg_targets() {
 fn calls_and_global_addresses_use_real_instructions() {
     let mut out = String::new();
     let frame = Frame::default();
-    for op in [MOp::Call { callee: "@callee".into() },
+    for op in [MOp::Call { callee: "@callee".into(), reg_args: 0 },
                MOp::La { dst: p(5), sym: "@object".into() },
                MOp::Copy { dst: p(5), src: p(5) }] {
         emit_inst(&op, &frame, &mut out);

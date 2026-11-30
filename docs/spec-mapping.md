@@ -890,7 +890,7 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 1. 按源码序下降 `Load` / `Store` / `Call` / `Memcpy`；它们的操作数递归下降纯值。
 2. 对本块定义的纯值，若命中边界且未落地，在终结指令之前 `materialize(v)`。
 3. 下降终结指令；`CondBr` 的条件若可融合，直接生成 `CondBr`。
-4. 发终结指令：`Br` → `Jump`；`CondBr` 两目标相同 → `Jump`；`Ret` → `Copy a0, value` + `Ret`（void 只发 `Ret`）；`Unreachable` → 自循环块。
+4. 发终结指令：`Br` → `Jump`；`CondBr` 两目标相同 → `Jump`；有值返回 → `Copy a0, value` + `Ret { has_value: true }`，void 返回 → `Ret { has_value: false }`；`Unreachable` → 自循环块。
 
 `materialize(v)`：先查 `materialized`；已发就直接返回 `VReg(v.0)`。跨块值直接返回 `VReg(v.0)`，不在使用块里补发定义——定义块负责发（`Load` / `Call` 由急切下降，纯值由第 2 步）。
 
@@ -958,13 +958,15 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 | `Phi` | `MPhi`，`incoming` 的块号经 `block_index` 换算 |
 | `Br` | `Jump` |
 | `CondBr` | `CondBr`；条件可融合时见下，否则先落地 0/1 再 `CondBr Ne reg, zero` |
-| `Ret(Some(v))` | `Copy { dst: P(a0), src: Reg(v) }` + `Ret`；`v` 是常量时发 `Li { dst: P(a0), imm }` |
-| `Ret(None)` | `Ret` |
+| `Ret(Some(v))` | `Copy { dst: P(a0), src: Reg(v) }` + `Ret { has_value: true }`；`v` 是常量时发 `Li { dst: P(a0), imm }` |
+| `Ret(None)` | `Ret { has_value: false }` |
 | `Unreachable` | `Unreachable` |
-| `Call { callee: FuncId, args }` | 前 8 个 `Copy` 到 `a0..a7`；其余 `StoreOutgoingArg`；`Call { callee: name }`；有返回值时 `Copy result, P(a0)` |
-| `Memcpy { dst, src, len }` | `dst→a0`、`src→a1`、长度→`a2`，`Call { callee: "memcpy" }` |
+| `Call { callee: FuncId, args }` | 前 8 个 `Copy` 到 `a0..a7`；其余 `StoreOutgoingArg`；`Call { callee: name, reg_args: min(args.len(), 8) }`；有返回值时 `Copy result, P(a0)` |
+| `Memcpy { dst, src, len }` | `dst→a0`、`src→a1`、长度→`a2`，`Call { callee: "memcpy", reg_args: 3 }` |
 
 `sret` 不需要特判：IR 里它已经是 `args[0]`，照常当第一个实参传进 `a0`。`has_calls` 在出现 `Call` / `Memcpy` 时置 true。当前 IR 与 MIR 的调用均按符号名直接调用；MIR 不单独表示汇编指令 `jalr`，它由 `Call` / `Ret` 发射。
+
+只读寄存器访问中，`Call` 隐式 use 前 `reg_args` 个参数寄存器、def 全部 caller-saved；`Ret` 仅在 `has_value` 为 true 时隐式 use `a0`。聚合经 sret 写回内存，返回指令的 `has_value` 为 false。可变访问只遍历显式寄存器，不改写这些隐式操作数。
 
 **`CondBr` 的 `Cmp` 融合**（`use_count == 1` 且未被迫落地）：
 
@@ -1089,8 +1091,8 @@ out
 | `StoreOutgoingArg { index }` | `sw src, 4 * index(sp)`；超范围先 `li t6, off` + `add t6, sp, t6` 再 `sw src, 0(t6)` |
 | `Jump` | `jal zero, target` |
 | `CondBr` | `b<inv> rs1, rs2, skip; jal zero, then; skip: jal zero, else` |
-| `Call { callee }` | `lui ra, %hi(callee)` + `jalr ra, %lo(callee)(ra)` |
-| `Ret` | 恢复实际保存的 s 寄存器及 `ra`、回收栈帧，再 `jalr zero, 0(ra)` |
+| `Call { callee, .. }` | `lui ra, %hi(callee)` + `jalr ra, %lo(callee)(ra)` |
+| `Ret { .. }` | 恢复实际保存的 s 寄存器及 `ra`、回收栈帧，再 `jalr zero, 0(ra)` |
 | `Unreachable` | `L: jal zero, L`（每个块一个唯一局部标签） |
 
 **`Li` 的拆分**（与 REIMU 的 `split_lo_hi` 一致）：

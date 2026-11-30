@@ -60,18 +60,18 @@ pub fn run(module: &mut Module, func_id: FuncId) {
     }
 }
 
-fn build_uses(m: &Module, cfg: &Cfg) -> UseMap {
-    let mut uses: UseMap = vec![Vec::new(); m.values.len()];
+fn build_uses(module: &Module, cfg: &Cfg) -> UseMap {
+    let mut uses: UseMap = vec![Vec::new(); module.values.len()];
     for (block, &block_id) in cfg.blocks.iter().enumerate() {
-        for inst_id in &m.blocks[block_id.0].insts {
-            for (index, &value_id) in m.insts[inst_id.0].kind.operands().iter().enumerate() {
+        for inst_id in &module.blocks[block_id.0].insts {
+            for (index, &value_id) in module.insts[inst_id.0].kind.operands().iter().enumerate() {
                 uses[value_id.0].push(Use {
                     site: Site::Inst { block, inst_id: *inst_id },
                     operand: index as u32,
                 });
             }
         }
-        for (index, &value_id) in m.blocks[block_id.0].terminator.operands().iter().enumerate() {
+        for (index, &value_id) in module.blocks[block_id.0].terminator.operands().iter().enumerate() {
             uses[value_id.0].push(Use { site: Site::Term(block), operand: index as u32 });
         }
     }

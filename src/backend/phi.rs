@@ -217,8 +217,8 @@ mod tests {
         };
         let mut func = function(vec![
             block(&[], &[1, 2], branch),
-            block(&[0], &[], MTerm::Ret),
-            block(&[0], &[], MTerm::Ret),
+            block(&[0], &[], MTerm::Ret { has_value: false }),
+            block(&[0], &[], MTerm::Ret { has_value: false }),
         ]);
         for target in 1..=2 {
             func.blocks[target].phis = vec![
@@ -267,7 +267,7 @@ mod tests {
                     target: MBlockId(1),
                 },
             ),
-            block(&[0], &[], MTerm::Ret),
+            block(&[0], &[], MTerm::Ret { has_value: false }),
         ]);
         func.blocks[0].insts.insert(
             0,
@@ -309,7 +309,7 @@ mod tests {
                     else_bb: MBlockId(2),
                 },
             ),
-            block(&[1], &[], MTerm::Ret),
+            block(&[1], &[], MTerm::Ret { has_value: false }),
         ]);
         func.blocks[1].phis = vec![
             MPhi {
@@ -351,8 +351,8 @@ mod tests {
                     else_bb: MBlockId(2),
                 },
             ),
-            block(&[0], &[], MTerm::Ret),
-            block(&[0], &[], MTerm::Ret),
+            block(&[0], &[], MTerm::Ret { has_value: false }),
+            block(&[0], &[], MTerm::Ret { has_value: false }),
         ]);
         func.blocks[1].phis.push(MPhi {
             dst: VReg(0),
