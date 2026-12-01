@@ -13,3 +13,7 @@ __pycache__/
 # Local files
 dev/
 *.local.*
+
+slides/
+
+.agents/

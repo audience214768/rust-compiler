@@ -163,7 +163,7 @@ src/
   ir/         # ③ LLVM 形状的内存 IR + 文本 .ll 打印器
   passes/     # ⑤ 各优化 pass
     mod.rs    #   optimize()：按函数跑 pass
-    cfg.rs    #   Cfg：后继 / 前驱 / RPO；可达性在 remove_unreachable 里现算
+    cfg.rs    #   Cfg：后继、前驱、RPO；清理不可达块与 phi 入边
     dom.rs    #   Dominators：idom + 支配边界
     mem2reg.rs#   使用表、选槽、φ 放置、rename
   backend/    # ④ 指令选择、寄存器分配、汇编输出
@@ -1499,11 +1499,11 @@ join:
 
 **前置条件只有一个谓词 `is_promotable`**：一个 alloca 可提升 ⟺ 它的类型是标量 **且** 它的 `ptr` 值的使用**只有 `Load`/`Store`**（没进过调用、没当过 `GEP` 的基址、没被 `store` 出去）。不满足就**留在内存里**——`Vec` / 被取地址的局部自动落选。
 
-**入口先删不可达块**：`remove_unreachable` 从入口做一次可达性标记（只在需要删块时现算，不存进 `Cfg`），没被标到的块全删——lowering 会留下它们（§2.3.2 三：封口后接着降的那块、两支都 `return` 之后的那个 join、落在不可达位置上的整个循环）。⚠ 判据必须是"**从入口可达**"而不是"没有前驱"：`fn f() { return; while c { } }` 留下的是一整片**没有入口的环**，按前驱删会删出死循环。支配树 / 支配边界 / 活跃性全都建立在"从入口可达"上，带着不可达块跑会算出没有意义的支配关系；这一步很小，但必须先跑。
+**入口先删不可达块**。`Cfg::build` 从入口做 DFS，只给可达块分配非零 RPO 编号。`remove_unreachable` 据此从函数的块列表移除不可达块，随后 `mem2reg` 用剩余块重建 CFG，供支配树和支配边界计算使用。
 
 算法是教科书流程：支配树（Cooper–Harvey–Kennedy 迭代法）→ 支配边界 → 在定义块的迭代 DF 上放 φ → 沿支配树 DFS rename（每个 alloca 一个"当前定义"栈）→ 把死掉的 `Alloca`/`Load`/`Store` 打成墓碑。
 
-代码落点：`src/passes/cfg.rs` 的 `Cfg`（后继 / 前驱 / RPO；可达性在 `remove_unreachable` 里现算）、`dom.rs` 的 `Dominators`（`idom` 与 `frontier`）、`mem2reg.rs` 的 `run` 串起"删不可达块 → 使用表 / 支配树 → 选槽 → 放 φ → rename"；`is_promotable` / `place_phis` / `rename` 均已在 `mem2reg.rs` 落地。
+`src/passes/mem2reg.rs` 的 `run` 依次清理不可达块、构建使用表与支配树、选择可提升的槽、放置 φ 并重命名。`src/passes/dom.rs` 的 `Dominators` 提供直接支配点与支配边界。
 
 mem2reg 的**正确性标准**：它**必须保持**下面的不变式 6（用的定义支配用点）——内存形态下这条是白拿的，SSA 形态下要靠 φ 的放置保住。
 
@@ -2068,6 +2068,10 @@ f:
 **优化目标是 REIMU 的 `Total cycles`**。权重表（`load`/`store` 各 **64**，`divide` 20，`branch` 10，`multiply` 4，`jalr` 2，`jal` 与算术各 1）⇒ **减少内存访问和分支的收益远大于减少算术指令**；mem2reg 与寄存器分配砍的正是**访存**。
 
 ### 4.3 运行机制与例子
+
+**标量算术折叠**对整数加、减、乘和取负按 32 位回绕。除法和取模遇到除数为零或有符号最小值与 `-1` 的组合时保留原指令。成功求值后才改写结果和原指令。
+
+**常量分支折叠**先按函数将条件已知的 `CondBr` 改成 `Br`，再用新的 CFG 清理不可达块。每个存活块的 `phi` 按实际存活的前驱边数保留入项。例如同一前驱的两条边合成一条后，对应的两个入项只留一个。
 
 pass 的形态就是「遍历 IR → 改写 IR」，不需要跨 pass 的调度框架。例子（常量传播 + DCE）：
 

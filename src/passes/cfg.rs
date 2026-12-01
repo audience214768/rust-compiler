@@ -1,10 +1,13 @@
-use crate::ir::{BlockId, FuncId, Module, Terminator};
+use std::collections::HashMap;
+
+use crate::ir::{BlockId, FuncId, InstKind, Module, Terminator};
 
 /// 一个函数的 CFG；所有数组按本函数块的下标索引，`blocks[下标]` 取回真实 `BlockId`。
 pub struct Cfg {
     pub blocks: Vec<BlockId>,
     pub succ: Vec<Vec<usize>>,
     pub pred: Vec<Vec<usize>>,
+    /// 从入口可达的块从 1 开始编号，不可达块为 0。
     pub rpo_index: Vec<usize>,
 }
 
@@ -55,13 +58,48 @@ impl Cfg {
     }
 
     pub fn remove_unreachable(&self, m: &mut Module, func_id: FuncId) {
-        let reachable = reach_from_entry(&self.succ);
         let mut index = 0;
         m.funcs[func_id.0].blocks.retain(|_| {
-            let keep = reachable[index];
+            let keep = self.rpo_index[index] != 0;
             index += 1;
             keep
         });
+    }
+}
+
+pub fn prune_unreachable_and_repair_phis(module: &mut Module, func_id: FuncId) {
+    let cfg = Cfg::build(module, func_id);
+    cfg.remove_unreachable(module, func_id);
+
+    for (index, &block_id) in cfg.blocks.iter().enumerate() {
+        if cfg.rpo_index[index] == 0 {
+            continue;
+        }
+
+        let mut edge_counts = HashMap::new();
+        for &pred in &cfg.pred[index] {
+            if cfg.rpo_index[pred] != 0 {
+                *edge_counts.entry(cfg.blocks[pred]).or_insert(0usize) += 1;
+            }
+        }
+
+        for inst_id in &module.blocks[block_id.0].insts {
+            match &mut module.insts[inst_id.0].kind {
+                InstKind::Phi { incomings } => {
+                    let mut remaining = edge_counts.clone();
+                    incomings.retain(|(_, pred)| {
+                        let Some(count) = remaining.get_mut(pred) else { return false; };
+                        if *count == 0 {
+                            return false;
+                        }
+                        *count -= 1;
+                        true
+                    });
+                }
+                InstKind::Nop => {}
+                _ => break,
+            }
+        }
     }
 }
 
@@ -71,24 +109,6 @@ pub fn successors(t: &Terminator) -> Vec<BlockId> {
         Terminator::CondBr { then_branch, else_branch, .. } => vec![*then_branch, *else_branch],
         Terminator::Ret(_) | Terminator::Unreachable => Vec::new(),
     }
-}
-
-fn reach_from_entry(succ: &[Vec<usize>]) -> Vec<bool> {
-    let mut reachable = vec![false; succ.len()];
-    if succ.is_empty() {
-        return reachable;
-    }
-    reachable[0] = true;
-    let mut stack = vec![0usize];
-    while let Some(block) = stack.pop() {
-        for &target in &succ[block] {
-            if !reachable[target] {
-                reachable[target] = true;
-                stack.push(target);
-            }
-        }
-    }
-    reachable
 }
 
 #[cfg(test)]

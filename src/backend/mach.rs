@@ -204,7 +204,7 @@ pub struct Frame {
     /// 相对调整后 sp 的字节偏移。
     pub spill: HashMap<VReg, u32>,
     pub callee_saved: Vec<PReg>,
-    /// select 中先累计 alloca 区大小，结束时加入区域前缀；分配后追加 spill，定帧后 16 对齐。
+    /// select 中先累计 alloca 区大小，结束时加入区域前缀（用于存放调用函数的参数+寄存器保留）；分配后追加 spill，定帧后 16 对齐。
     pub size: u32,
     /// 本函数所有调用中最大的栈实参区字节数。
     pub outgoing: u32,

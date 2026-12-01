@@ -62,13 +62,13 @@
 
 **M4 当前进度**：后端用 23 色着色一次。普通指令和条件分支的 spill 源用 `t0/t1` 加载，同值共享一次加载，spill 目标用 `t2` 写回。其余虚拟寄存器按着色结果写回，再统计 callee-saved。栈槽按 4 字节对齐，大偏移在定帧阶段展开。回归点包括 `spill_reloads_both_conditional_branch_operands`（`loop-state-merges`）和 `spill_slots_align_and_large_offsets_expand_at_frame_finish`（`comprehensive-large-frame`）。全量单测 152/152，官方 CodeGen 60/60、115/115 组 io。
 
-**后续任务**：推进选择折叠、图着色寄存器分配与复制合并；条件分支当前统一发长形式，按距离缩短留待后续优化。保持 CodeGen 60/60 与 115 组 io 不回退，AI 单次生成限制仍按 §4.2 执行。
+**下一项优化**：在常量折叠之后加入死代码消除。算术折叠按 32 位回绕，无法求值的除法和取模保留原指令，单测覆盖整数边界及死分支中的除零。常量分支已接入 CFG 清理，`folded_branch_prunes_*` 覆盖不可达前驱、两个存活块之间被删的边和重边。用 `scalar-optimization` 检查优化 IR 与三组 REIMU 输出，并回归全量 CodeGen。
 
-**23 色性能基线**：官方 Optimization 13/13、39/39 组 io。REIMU 周期数报告保存在本地 `target/tests/run-0581jlkj/optimization-cycles.json`，供后续比较重着色策略。
+**23 色性能基线**：官方 Optimization 13/13、39/39 组 io。REIMU 周期数报告保存在本地 `target/tests/run-0581jlkj/optimization-cycles.json`，供后续优化逐输入比较。
 
 **M1 出口判据**：一段手写程序（算术 + 局部变量 + 分支 + `get_i32` / `println_i32`，无 phi、无用户自定义函数、无 >8 参数）经 `--stage=codegen` 产出 `.s`，REIMU 跑出的 stdout 与预期逐字节相符；`cargo build` 不新增告警。
 
-**紧接着**：M2–M6 见 §1.3。
+**CodeGen 收尾**：M2–M6 见 §1.3。
 
 **最近一次全绿基线**（M1 出口时重跑，量数前先 `cargo build`）：`lex` 53/53 · `parser` 442/442 · `semantic` 236/236 · `ir` 60/60（115 组 io）。
 
@@ -107,7 +107,7 @@
 | M2 | 六张预处理表 + 折叠 + 剩余 IR 形状 + 栈实参 / Memcpy / ABI 边角 | `integer-arithmetic`、`calls-recursion-and-abi` | |
 | M3 | phi 消除 + 临界边 + 并行复制（边拆分块、复制临时 vreg） | `loops-and-jumps`、`loop-state-merges` + 单测 | phi 单测完成；REIMU 回归待后续模块落地 |
 | M4 | 活跃性 + 图着色 + spill（替换栈槽基线） | 全量 `STAGE=codegen` 不回退 | 23 色单轮版通过 60/60 用例和 115/115 组 io |
-| M5 | coalescing + 大偏移 / 分支范围合法化 | 全量 + `comprehensive-large-frame` | |
+| M5 | 大偏移 / 分支范围合法化 | 全量 + `comprehensive-large-frame` | |
 | M6 | 全量回归 + 文档收尾 | 60/60 × 115 io | |
 
 - 数据布局：标量 4 字节 4 对齐，`bool` 1 字节，`()` 0 字节，`&[T; N]` 一个 word。
@@ -118,12 +118,12 @@
 
 按依赖顺序推进，每完成一项跑一遍全量周期数统计：
 
-1. 常量传播 + 死代码消除
+1. 常量传播 + 死代码消除（先做折叠，再处理常量分支与死代码）
 2. CFG + 活跃性分析 → 寄存器分配（图着色 + 溢出；M4 已有基线）
 3. 内联（配合内联后的常量传播收益最大）
 4. 尾递归优化
 5. 除法/模数优化（2 的幂 → 移位；常量除数 → 魔数乘法）
-6. 增益项按周期数取舍：GVN/CSE、循环不变量外提、强度削减、窥孔、分支布局
+6. 按周期数选择可选优化，包括 GVN/CSE、循环不变量外提、强度削减、窥孔、分支布局和复制偏好着色。复制偏好着色优先看 `loop-state-merges` 的收益，并用 `live-state-calls` 检查 spill 回归。
 
 每周记录周期数并做本地排名预估；排名冲刺期保留可回退的 tag。
 

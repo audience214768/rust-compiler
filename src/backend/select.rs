@@ -1041,7 +1041,11 @@ mod tests {
 
     #[test]
     fn constant_condition_is_materialized_and_unreachable_is_preserved() {
-        let mut module = lower("fn choose() { if true {} } fn main() {}");
+        // 单测直接向指令选择传入常量条件，避免中端先把条件分支折成跳转。
+        let src = b"fn choose() { if true {} } fn main() {}";
+        let ast = crate::frontend::parser::parse_crate(src).unwrap();
+        let checked = crate::sema::check(&ast, src).unwrap();
+        let mut module = crate::ir::lower::program(&ast, src, checked);
         let id = function_id(&module, "@__rx.choose");
         let func = function(&module, id);
         let branch = func.blocks.iter().find(|block|

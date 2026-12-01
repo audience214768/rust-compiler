@@ -236,7 +236,6 @@ fn color_graph(graph: &mut InterferenceGraph, allocatable: &[PReg]) -> Coloring 
     Coloring { colors, spilled }
 }
 
-/// `allocatable` 按选色优先级排列，需包含互异的可分配寄存器。
 fn color_function(func: &MFunction, allocatable: &[PReg]) -> Coloring {
     let mut graph = build_interference(func, allocatable);
     color_graph(&mut graph, allocatable)
