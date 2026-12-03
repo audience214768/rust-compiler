@@ -62,9 +62,9 @@
 
 **M4 当前进度**：后端用 23 色着色一次。普通指令和条件分支的 spill 源用 `t0/t1` 加载，同值共享一次加载，spill 目标用 `t2` 写回。其余虚拟寄存器按着色结果写回，再统计 callee-saved。栈槽按 4 字节对齐，大偏移在定帧阶段展开。回归点包括 `spill_reloads_both_conditional_branch_operands`（`loop-state-merges`）和 `spill_slots_align_and_large_offsets_expand_at_frame_finish`（`comprehensive-large-frame`）。全量单测 152/152，官方 CodeGen 60/60、115/115 组 io。
 
-**下一项优化**：在常量折叠之后加入死代码消除。算术折叠按 32 位回绕，无法求值的除法和取模保留原指令，单测覆盖整数边界及死分支中的除零。常量分支已接入 CFG 清理，`folded_branch_prunes_*` 覆盖不可达前驱、两个存活块之间被删的边和重边。用 `scalar-optimization` 检查优化 IR 与三组 REIMU 输出，并回归全量 CodeGen。
+**DCE 已接入中端。** 在 `mem2reg`、常量折叠和 CFG 清理之后，从函数仍持有的块收集起点并清扫死指令。`scalar-optimization` 和 `pruned_call_and_return_do_not_keep_computations_alive` 覆盖死块残留导致的漏删。修正版单测 159/159，官方 CodeGen 60/60、115/115 组 io。
 
-**23 色性能基线**：官方 Optimization 13/13、39/39 组 io。REIMU 周期数报告保存在本地 `target/tests/run-0581jlkj/optimization-cycles.json`，供后续优化逐输入比较。
+**当前性能基线**为 32,159,170,440 个 REIMU 周期，官方 Optimization 13/13、39/39 组 io。各次优化的变化见 §1.4。
 
 **M1 出口判据**：一段手写程序（算术 + 局部变量 + 分支 + `get_i32` / `println_i32`，无 phi、无用户自定义函数、无 >8 参数）经 `--stage=codegen` 产出 `.s`，REIMU 跑出的 stdout 与预期逐字节相符；`cargo build` 不新增告警。
 
@@ -125,7 +125,30 @@
 5. 除法/模数优化（2 的幂 → 移位；常量除数 → 魔数乘法）
 6. 按周期数选择可选优化，包括 GVN/CSE、循环不变量外提、强度削减、窥孔、分支布局和复制偏好着色。复制偏好着色优先看 `loop-state-merges` 的收益，并用 `live-state-calls` 检查 spill 回归。
 
-每周记录周期数并做本地排名预估；排名冲刺期保留可回退的 tag。
+排名冲刺期保留可回退的 tag。
+
+#### 性能记录
+
+每次完成优化后运行 `make test STAGE=optimization`。同一套 13 个 workload、39 组输入全部通过后，保存每组的 REIMU `Total cycles` 到 [optimization-cycles.json](optimization-cycles.json)，并追加一行。总周期是 39 组之和。几何平均变化先将每个 workload 的三组周期相加，再取 13 个「本次 ÷ 上次」比值的几何平均并减一。负数表示周期下降。
+
+2026-12-01 使用同一个 REIMU 版本 `66dcdbd` 重测栈槽后端、23 色版本和当前版本。中间两个开发快照采用当时留存的报告，各阶段均通过 39 组 Optimization 输入。
+
+| 版本或改动 | 总周期 | 总周期变化 | 几何平均变化 | 周期发生变化的输入 |
+|---|---:|---:|---:|---:|
+| 栈槽后端 `a1f8f64`，关闭中端优化 | 505,469,966,461 | — | — | — |
+| 同一版本开启 mem2reg | 348,724,436,875 | −31.0099% | −32.8481% | 39/39 |
+| 23 色图着色寄存器分配 `2ef592a` | 32,478,827,650 | −90.6864% | −91.4991% | 39/39 |
+| 初版常量折叠与常量分支折叠 | 32,394,641,377 | −0.2592% | −0.7059% | 30/39 |
+| CFG 与 `phi` 清理、移位和布尔取反修正 | 32,394,641,377 | 0% | 0% | 0/39 |
+| 整数回绕与除法、取模边界修正 `6f1d62d` | 32,394,641,377 | 0% | 0% | 0/39 |
+| 初版 DCE（遍历整个 arena） | 32,332,972,020 | −0.1904% | −0.4585% | 30/39 |
+| DCE 沿函数块列表遍历 | 32,159,170,440 | −0.5375% | −0.3078% | 3/39 |
+
+初版常量折叠合计节省 84,186,273 个周期。按 workload 看，`large-control-flow` 下降 4.1967%，`integer-mixing` 下降 2.9817%，`scalar-optimization` 下降 0.8871%。前两次常量折叠相关快照的 CodeGen 分别为 55/60 和 59/60，整数边界修正后为 60/60。
+
+2026-12-03 用 REIMU `66dcdbd` 对比关闭 DCE、初版 DCE 和修正版，三组均通过 39 组输入。关闭 DCE 的逐输入周期与 `6f1d62d` 一致。修正版相对关闭 DCE 总周期下降 0.7269%，13 个 workload 的周期几何平均下降 0.7649%。`graph-bfs` 上升 0.1607%，变化已出现在初版 DCE。
+
+修正遍历后，`scalar-optimization` 的 `unused` 两条乘法从优化后的 `.ll` 消失，三组周期合计从 4,424,255,885 降到 4,250,454,305（−3.9284%），其余 workload 的周期与初版 DCE 一致。另测 100,000 次循环，每轮计算仅供常量死分支使用的 `i * 12345 + 7`，三版均输出 `350000`。关闭 DCE、初版和修正版分别为 2,701,588、2,701,587、2,001,587 个周期，修正版相比关闭 DCE 下降 25.91%。
 
 ---
 
@@ -227,7 +250,7 @@
 | **深递归 vs 1 MiB 栈** | `comprehensive-*`（quicksort / shortest-path / owned-tree / stack-machine / large-frame）与 `calls-recursion-and-abi` 压栈深度；帧布局每个字节都要算清 | W9–W12 |
 | **大帧 / 大偏移 / 分支范围** | 超过 12 位的栈偏移、超过 ±4 KiB 的条件分支要在发光前合法化；`comprehensive-large-frame` 专门压 | M5 |
 | **判分机 RUN 未知** | 见 §3.1；真不行时 vendor REIMU | W12 前 |
-| **Optimize 排名** | 13 个 workload 按 cycle 几何平均计分；每周记周期数，避免最后一周才发现差距 | W13–W16 |
+| **Optimize 排名** | 13 个 workload 按 cycle 几何平均计分；每项优化后记录周期数，见 §1.4 | W13–W16 |
 | **单人开发，无并行冗余** | 每阶段结束打 tag，保证任何时刻都有一个可交付版本 | 全程 |
 
 ---

@@ -74,7 +74,7 @@ Clang 集成汇编器与钉版 REIMU 都必须接受
 
 **支配 / 支配树 / 支配边界。** "块 A **支配** 块 B" = **从入口走到 B 的每条路径都必经 A**（入口支配所有块）。支配关系排成树就是**支配树**（每个块挂在"离它最近的必经块"下）。块 X 落在 A 的**支配边界**里 ⟺ A 的定义在 X 的一条来路上有效、另一条上无效。⇒ mem2reg 用前两个算 φ 的插入点（§2.3.3），不变式 6 用第一个（§2.3.4）。
 
-**DCE / 内联。** DCE = dead code elimination = **死代码消除**：一条指令的结果没人再用、自己又没有副作用（不是 `store`、不是调用）就删掉。**内联** = 把被调函数的体**搬进调用点**，消掉这次调用。两者都在必做优化里（§4.1）。
+**死代码消除**（DCE）从终结指令和有副作用的指令追踪它们依赖的值，删除其余无用计算。**内联**把被调函数的体搬进调用点，消掉这次调用。两者都在必做优化里（§4.1）。
 
 **GEP（getelementptr）。** LLVM 的"**算地址**"指令：给基址 + 类型 + 下标，返回"第几个字段 / 第几个元素"的**地址**（不是那个值）。⇒ 对应 `InstKind::Gep` 与 `GepStep`；字段下标取 `StructDef.fields` 的顺序、元素跨步取 `Layout.size`（§2.2.1）。它**只算地址、不访问内存**。
 
@@ -863,7 +863,7 @@ pub struct Use { pub site: Site, pub operand: u32 }
 |---|---|
 | printer（§2.2.4） | `Inst` / `Param` 进函数内的本地编号表（形参按 `index` 排在最前）；`Const` 打内联字面量、`Global` 打 `@名` |
 | 后端（阶段三） | `Const` ⇒ 立即数；`Param` ⇒ 入口从 `a0…` 搬进来；`Global` ⇒ `la` 取地址；`Inst` ⇒ 它在定义处分配到的寄存器 / 栈槽——**"是不是指令算出来的"就等于"它有没有一个定义点可供分配"** |
-| mem2reg / DCE（§2.3.3） | 提升谁：`Inst(id)` 里 `insts[id]` 是 `Alloca` 的那些；改写用点、判"结果没人用"都走 `uses[v]` |
+| mem2reg / DCE（§2.3.3、§4.3） | mem2reg 通过 `Inst(id)` 找到 `Alloca`，用函数的用点表改写引用；DCE 通过 `Inst(id)` 从活操作数找到定义 |
 | `verify()`（§2.3.4） | 不变式 1（`inst.result` 与 `ValueKind::Inst` 互相一致）与 7（`uses` 与 `InstKind::operands()` 一致）就是照它查的 |
 | 开发期断言 / dump | `Inst(id)` ⇒ `insts[id].span`（§2.2.2：span 只服务开发期） |
 
@@ -2060,7 +2060,7 @@ f:
 |---|---|
 | mem2reg | 支配树 / 支配边界（算 φ 插入点） |
 | 常量传播 | 常量格（`Vec<Option<ConstVal>>`，与 value arena 同序） |
-| DCE | use-def 链 |
+| DCE | 按 `InstId` 索引的存活标记、工作列表、`ValueKind::Inst` 指向的定义 |
 | 内联 | 调用图（`Vec<Vec<FuncId>>`）+ 函数体大小估计 |
 | 寄存器分配 | CFG + 活跃区间 + 冲突图 |
 | 循环优化 | 自然循环识别（回边 + 支配关系） |
@@ -2073,15 +2073,7 @@ f:
 
 **常量分支折叠**先按函数将条件已知的 `CondBr` 改成 `Br`，再用新的 CFG 清理不可达块。每个存活块的 `phi` 按实际存活的前驱边数保留入项。例如同一前驱的两条边合成一条后，对应的两个入项只留一个。
 
-pass 的形态就是「遍历 IR → 改写 IR」，不需要跨 pass 的调度框架。例子（常量传播 + DCE）：
-
-```
-优化前:  %a = add i32 1, 2
-         %b = mul i32 %a, 4
-         ret i32 %b
-
-优化后:  ret i32 12          ← 两条指令都没了
-```
+**死代码消除**在 CFG 清理后运行。收集起点和清扫指令都沿 `Function.blocks → BasicBlock.insts` 遍历，块和指令的 arena 供按 ID 查找。`Call`、`Store`、`Memcpy` 及终结指令的值操作数提供起点，工作列表通过 `ValueKind::Inst` 追踪定义。剩余的死指令置为 `Nop`，同时清掉结果。例如剪掉调用 `println_i32(v)` 的分支后，若 `v` 仅供该调用使用，DCE 会删掉定义 `v` 的计算链。
 
 **本阶段要满足的测试点**：`optimization` 13 个 workload × 39 组 io（每个 workload 三组输入：`.small` / `.large` / `.large-variant`）。workload 是算法级的——`quicksort`/`merge-sort`/`prime-sieve`/`matrix-multiply`/`floyd-warshall`/`graph-bfs`/`jacobi-stencil`/`knapsack`/`recursive-heap-tree`/`integer-mixing`/`scalar-optimization`/`large-control-flow`/`live-state-calls`+`loop-state-merges`。
 
