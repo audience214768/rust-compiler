@@ -249,6 +249,28 @@
         "recursive-heap-tree": [494593, 1457428876, 2915060116],
         "scalar-optimization": [43811, 1932005259, 2318405235]
       }
+    },
+    {
+      "stage": "常量除法与取模",
+      "date": "2026-12-04",
+      "compiler_revision": null,
+      "source_report": "target/tests/run-me3qsemt/optimization-cycles.json",
+      "total_cycles": 31178246201,
+      "cycles_by_workload": {
+        "floyd-warshall": [303758, 681736069, 1429446912],
+        "graph-bfs": [846488, 977038576, 1953589808],
+        "integer-mixing": [5161, 84565788, 101479182],
+        "jacobi-stencil": [348741, 1279137317, 2753789861],
+        "knapsack": [842676, 833959388, 1270648606],
+        "large-control-flow": [104624, 51964313, 64954467],
+        "live-state-calls": [259659, 567194491, 851808099],
+        "loop-state-merges": [20190, 180855454, 216968451],
+        "matrix-multiply": [227560, 751627770, 1424423842],
+        "merge-sort": [329781, 1314847244, 2747049765],
+        "prime-sieve": [198239, 1007313010, 2022774181],
+        "recursive-heap-tree": [493663, 1452145681, 2904493081],
+        "scalar-optimization": [43811, 1932005259, 2318405235]
+      }
     }
   ]
 }

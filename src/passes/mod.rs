@@ -17,3 +17,4 @@ pub fn optimize(module: &mut Module) {
     constant_folding::run(module);
     dce::run(module);
 }
+

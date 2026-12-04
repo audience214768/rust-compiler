@@ -96,6 +96,7 @@ fn emit_inst(inst: &MOp, frame: &Frame, out: &mut String) {
                 AluOp::Or => "or", AluOp::Xor => "xor", AluOp::Sll => "sll",
                 AluOp::Srl => "srl", AluOp::Sra => "sra", AluOp::Slt => "slt",
                 AluOp::Sltu => "sltu", AluOp::Mul => "mul", AluOp::Div => "div",
+                AluOp::Mulh => "mulh", AluOp::Mulhu => "mulhu",
                 AluOp::Divu => "divu", AluOp::Rem => "rem", AluOp::Remu => "remu",
             };
             out.push_str(&format!("    {op} {}, {}, {}\n", reg_name(*rd), reg_name(*rs1), reg_name(*rs2)));

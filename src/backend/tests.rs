@@ -187,6 +187,8 @@ impl Machine {
 fn alu(op: AluOp, a: i32, b: i32) -> i32 {
     match op {
         AluOp::Add => a.wrapping_add(b), AluOp::Sub => a.wrapping_sub(b), AluOp::Mul => a.wrapping_mul(b),
+        AluOp::Mulh => ((i64::from(a) * i64::from(b)) >> 32) as i32,
+        AluOp::Mulhu => ((u64::from(a as u32) * u64::from(b as u32)) >> 32) as i32,
         AluOp::And => a & b, AluOp::Or => a | b, AluOp::Xor => a ^ b,
         AluOp::Sll => a.wrapping_shl(b as u32), AluOp::Sra => a.wrapping_shr(b as u32),
         AluOp::Srl => (a as u32).wrapping_shr(b as u32) as i32,
@@ -207,6 +209,69 @@ fn check(src: &str, input: &[i32], expected: &[i32]) {
         assert_eq!(machine.output, expected, "optimize={optimize}");
         assert_eq!(machine.regs[abi::SP.0], 0x1000000);
     }
+}
+
+#[test]
+fn constant_division_and_remainder_match_integer_arithmetic() {
+    let signed_divisors = [1, 2, 8, 4096, -8, i32::MIN, 3, 5, 7, 1009, -1009, i32::MAX];
+    let unsigned_divisors = [1, 2, 8, 4096, 1 << 31, 3, 5, 7, 1000, (1 << 31) + 1, u32::MAX];
+    let mut src = String::from("fn main() { let x = get_i32(); let u = x as u32;");
+    for d in signed_divisors {
+        src.push_str(&format!("println_i32(x / ({d})); println_i32(x % ({d}));"));
+    }
+    for d in unsigned_divisors {
+        src.push_str(&format!("println_i32((u / {d}u32) as i32); println_i32((u % {d}u32) as i32);"));
+    }
+    src.push_str("if x != -2147483648 { println_i32(x / -1); println_i32(x % -1); }");
+    src.push('}');
+
+    let mut inputs = vec![i32::MIN, i32::MIN + 1, -2019, -2018, -1009, -9, -8, -7, -1, 0, 1, 7, 8, 9,
+                          999, 1000, 1001, 1008, 1009, 1010, i32::MAX - 1, i32::MAX];
+    let mut random = 1u32;
+    for _ in 0..64 {
+        random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+        inputs.push(random as i32);
+    }
+    for optimize in [false, true] {
+        let module = lower(&src, optimize);
+        let functions = compile(&module);
+        for &x in &inputs {
+            let u = x as u32;
+            let mut expected = Vec::new();
+            for d in signed_divisors { expected.extend([x / d, x % d]); }
+            for d in unsigned_divisors { expected.extend([(u / d) as i32, (u % d) as i32]); }
+            if x != i32::MIN { expected.extend([-x, 0]); }
+            let mut machine = Machine::new(&module, &[x]);
+            machine.call(&functions, "main");
+            assert_eq!(machine.output, expected, "x={x}, optimize={optimize}");
+        }
+    }
+}
+
+#[test]
+fn constant_division_selects_shifts_and_high_products() {
+    let module = lower(r#"
+        fn power(x: i32) -> i32 { x / 8 }
+        fn signed(x: i32) -> i32 { x % 1009 }
+        fn unsigned(x: u32) -> u32 { x / 7u32 }
+        fn variable(x: i32, y: i32) -> i32 { x / y }
+        fn zero(x: u32) -> u32 { x % 0u32 }
+        fn minus_one(x: i32) -> i32 { x / -1 }
+        fn main() {}
+    "#, true);
+    let functions = compile(&module);
+    let ops = |name| functions[name].blocks.iter().flat_map(|block| &block.insts);
+    assert!(ops("__rx.power").any(|op| matches!(op, MOp::AluRI { op: AluOp::Sra, imm: 3, .. })));
+    let has_op = |name, expected| ops(name).any(|op| matches!(op, MOp::AluRR { op, .. } if *op == expected));
+    assert!(has_op("__rx.signed", AluOp::Mulh));
+    assert!(has_op("__rx.unsigned", AluOp::Mulhu));
+    assert!(has_op("__rx.variable", AluOp::Div));
+    assert!(has_op("__rx.zero", AluOp::Remu));
+    assert!(has_op("__rx.minus_one", AluOp::Sub));
+    assert!(!has_op("__rx.minus_one", AluOp::Div));
+    assert!(!has_op("__rx.power", AluOp::Div));
+    assert!(!has_op("__rx.signed", AluOp::Rem));
+    assert!(!has_op("__rx.unsigned", AluOp::Divu));
 }
 
 #[test]

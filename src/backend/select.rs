@@ -64,12 +64,39 @@ fn fits_imm12(imm: i32) -> bool {
 fn operand_reg(out: &mut MFunction, block: MBlockId, operand: Operand) -> Reg {
     match operand {
         Operand::Reg(reg) => reg,
-        Operand::Imm(0) => Reg::P(ZERO),
-        Operand::Imm(imm) => {
-            let dst = Reg::V(out.alloc_vreg());
-            out.blocks[block.0].emit(MOp::Li { dst, imm });
-            dst
+        Operand::Imm(imm) => imm_reg(out, block, imm),
+    }
+}
+
+fn imm_reg(out: &mut MFunction, block: MBlockId, imm: i32) -> Reg {
+    if imm == 0 {
+        return Reg::P(ZERO);
+    }
+    let dst = Reg::V(out.alloc_vreg());
+    out.blocks[block.0].emit(MOp::Li { dst, imm });
+    dst
+}
+
+fn emit_alu_rr(out: &mut MFunction, block: MBlockId, op: AluOp, dst: Reg, rs1: Reg, rs2: Reg) {
+    out.blocks[block.0].emit(MOp::AluRR { op, rd: dst, rs1, rs2 });
+}
+
+fn emit_alu_imm(out: &mut MFunction, block: MBlockId, op: AluOp, dst: Reg, rs1: Reg, imm: i32) {
+    let ri = match op {
+        AluOp::Add | AluOp::And | AluOp::Or | AluOp::Xor | AluOp::Slt | AluOp::Sltu
+            if fits_imm12(imm) => Some((op, imm)),
+        AluOp::Sub => {
+            let imm = imm.wrapping_neg();
+            fits_imm12(imm).then_some((AluOp::Add, imm))
         }
+        AluOp::Sll | AluOp::Srl | AluOp::Sra if (0..=31).contains(&imm) => Some((op, imm)),
+        _ => None,
+    };
+    if let Some((op, imm)) = ri {
+        out.blocks[block.0].emit(MOp::AluRI { op, rd: dst, rs1, imm });
+    } else {
+        let rs2 = imm_reg(out, block, imm);
+        emit_alu_rr(out, block, op, dst, rs1, rs2);
     }
 }
 
@@ -94,55 +121,120 @@ fn emit_alu(
         (lhs, rhs)
     };
 
-    let rs1 = match lhs {
-        Operand::Reg(reg) => reg,
-        Operand::Imm(imm) => operand_reg(out, mblock_id, Operand::Imm(imm)),
-    };
+    let rs1 = operand_reg(out, mblock_id, lhs);
 
     match rhs {
-        Operand::Reg(reg) => out.blocks[mblock_id.0].emit(MOp::AluRR {
-            op,
-            rd: dst,
-            rs1,
-            rs2: reg,
-        }),
+        Operand::Reg(rs2) => emit_alu_rr(out, mblock_id, op, dst, rs1, rs2),
         Operand::Imm(imm) => {
-            let ri = match op {
-                AluOp::Add | AluOp::And | AluOp::Or | AluOp::Xor | AluOp::Slt | AluOp::Sltu
-                    if fits_imm12(imm) =>
-                {
-                    Some((op, imm))
-                }
-                AluOp::Sub => {
-                    let neg = imm.wrapping_neg();
-                    if fits_imm12(neg) {
-                        Some((AluOp::Add, neg))
-                    } else {
-                        None
-                    }
-                }
-                AluOp::Sll | AluOp::Srl | AluOp::Sra if (0..=31).contains(&imm) => Some((op, imm)),
-                _ => None,
-            };
-            match ri {
-                Some((op, imm)) => out.blocks[mblock_id.0].emit(MOp::AluRI {
-                    op,
-                    rd: dst,
-                    rs1,
-                    imm,
-                }),
-                None => {
-                    let rs2 = operand_reg(out, mblock_id, Operand::Imm(imm));
-                    out.blocks[mblock_id.0].emit(MOp::AluRR {
-                        op,
-                        rd: dst,
-                        rs1,
-                        rs2,
-                    });
-                }
+            if !emit_const_division(out, mblock_id, op, dst, rs1, imm) {
+                emit_alu_imm(out, mblock_id, op, dst, rs1, imm);
             }
         }
     }
+}
+
+/// 搜索向上取整的倒数乘数。signed 的精度按 31 位幅值计算。
+/// Granlund–Montgomery, PLDI 1994, 定理 4.2 和 5.1。
+fn division_multiplier(divisor: u32, signed: bool) -> (u64, i32) {
+    let divisor = u128::from(divisor);
+    let bits = 32 - u32::from(signed);
+    for shift in u32::from(signed)..=bits {
+        let scale = 1u128 << (bits + shift);
+        let multiplier = scale / divisor + 1;
+        if multiplier * divisor - scale <= 1u128 << shift {
+            return (multiplier as u64, (bits + shift - 32) as i32);
+        }
+    }
+    unreachable!("nonzero divisor must admit a multiplier")
+}
+
+fn emit_const_division(
+    out: &mut MFunction,
+    block: MBlockId,
+    op: AluOp,
+    dst: Reg,
+    lhs: Reg,
+    divisor: i32,
+) -> bool {
+    let (signed, remainder) = match op {
+        AluOp::Div => (true, false),
+        AluOp::Divu => (false, false),
+        AluOp::Rem => (true, true),
+        AluOp::Remu => (false, true),
+        _ => return false,
+    };
+    if divisor == 0 {
+        return false;
+    }
+
+    let magnitude = if signed { divisor.unsigned_abs() } else { divisor as u32 };
+    let negate = signed && divisor < 0;
+    if magnitude == 1 {
+        let zero = Reg::P(ZERO);
+        match (remainder, negate) {
+            (true, _) => out.blocks[block.0].emit(MOp::Copy { dst, src: zero }),
+            (false, true) => emit_alu_rr(out, block, AluOp::Sub, dst, zero, lhs),
+            (false, false) => out.blocks[block.0].emit(MOp::Copy { dst, src: lhs }),
+        }
+        return true;
+    }
+
+    let power_of_two = magnitude.is_power_of_two();
+    let shift = magnitude.trailing_zeros() as i32;
+    if power_of_two && !signed && remainder {
+        emit_alu_imm(out, block, AluOp::And, dst, lhs, (magnitude - 1) as i32);
+        return true;
+    }
+
+    let quotient = if remainder { Reg::V(out.alloc_vreg()) } else { dst };
+    let shift_op = if signed { AluOp::Sra } else { AluOp::Srl };
+    if power_of_two {
+        let dividend = if signed {
+            emit_alu_imm(out, block, AluOp::Sra, quotient, lhs, 31);
+            emit_alu_imm(out, block, AluOp::Srl, quotient, quotient, 32 - shift);
+            emit_alu_rr(out, block, AluOp::Add, quotient, lhs, quotient);
+            quotient
+        } else {
+            lhs
+        };
+        emit_alu_imm(out, block, shift_op, quotient, dividend, shift);
+    } else {
+        let (multiplier, mut shift) = division_multiplier(magnitude, signed);
+        let magic = multiplier as i32;
+        let mul_op = if signed { AluOp::Mulh } else { AluOp::Mulhu };
+        emit_alu_imm(out, block, mul_op, quotient, lhs, magic);
+
+        if signed && magic < 0 {
+            emit_alu_rr(out, block, AluOp::Add, quotient, quotient, lhs);
+        } else if multiplier > u64::from(u32::MAX) {
+            let delta = Reg::V(out.alloc_vreg());
+            emit_alu_rr(out, block, AluOp::Sub, delta, lhs, quotient);
+            emit_alu_imm(out, block, AluOp::Srl, delta, delta, 1);
+            emit_alu_rr(out, block, AluOp::Add, quotient, quotient, delta);
+            shift -= 1;
+        }
+        if shift != 0 {
+            emit_alu_imm(out, block, shift_op, quotient, quotient, shift);
+        }
+        if signed {
+            let negative = Reg::V(out.alloc_vreg());
+            emit_alu_imm(out, block, AluOp::Srl, negative, lhs, 31);
+            emit_alu_rr(out, block, AluOp::Add, quotient, quotient, negative);
+        }
+    }
+
+    if remainder {
+        let (op, imm) = if power_of_two {
+            (AluOp::Sll, shift)
+        } else {
+            (AluOp::Mul, magnitude as i32)
+        };
+        emit_alu_imm(out, block, op, quotient, quotient, imm);
+        emit_alu_rr(out, block, AluOp::Sub, dst, lhs, quotient);
+    } else if negate {
+        emit_alu_rr(out, block, AluOp::Sub, dst, Reg::P(ZERO), quotient);
+    }
+    true
 }
 
 impl<'a> Selector<'a> {

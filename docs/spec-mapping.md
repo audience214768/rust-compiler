@@ -896,7 +896,7 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 
 ### 8.2 IR → MIR 指令映射
 
-常量在 IR 里是 32 位比特：`ConstKind::Int(i32)` 直接放进 `Imm(i32)`；`Zero` / `Null` 是 0；`Bytes` 只出现在全局。`Operand::Imm` 只用于 `MPhi.incoming`；phi 消除时常量入值直接发 `Li`，其余常数在发射前经 `operand_reg` 落地（`Imm(0)` 用 `x0`，其余 `Li`）。`AluRI.imm` 是有符号 12 位，移位立即数是 5 位。
+常量在 IR 里是 32 位比特：`ConstKind::Int(i32)` 直接放进 `Imm(i32)`；`Zero` / `Null` 是 0；`Bytes` 只出现在全局。`Operand::Imm` 用于选择时的操作数及 `MPhi.incoming`；phi 消除时常量入值直接发 `Li`，需要寄存器的选择用 `operand_reg` 落地（`Imm(0)` 用 `x0`，其余 `Li`）。`AluRI.imm` 是有符号 12 位，移位立即数是 5 位。
 
 **`Binary`**：
 
@@ -905,10 +905,17 @@ T = 某个受支持的标量类型，I = 受支持的有符号整数，L / R = �
 | `Add` / `And` / `Or` / `Xor` | 常量在 12 位内（任一侧） | 常量换到 rhs，`AluRI` 对应 op |
 | `Sub` | rhs 是常数，且 `-rhs` 在 12 位内 | `AluRI { op: Add, imm: rhs.wrapping_neg() }`；`i32::MIN` 走 `AluRR` |
 | `Shl` / `LShr` / `Ashr` | rhs 是常数且在 `[0, 31]` | `AluRI`（`slli` / `srli` / `srai`，5 位立即数） |
-| `Mul` / `SDiv` / `UDiv` / `SRem` / `URem` | — | `AluRR Mul/Div/Divu/Rem/Remu`（无立即数形式） |
+| `SDiv` / `UDiv` / `SRem` / `URem` | rhs 是非零常量 | `emit_const_division` 处理单位除数、移位或高位乘法 |
+| `Mul` / `SDiv` / `UDiv` / `SRem` / `URem` | 常规下降 | `AluRR Mul/Div/Divu/Rem/Remu`（无立即数形式） |
 | 其余 | — | `AluRR`；放不进立即数字段或位置不对的常量先 `Li` 到临时寄存器 |
 
-两侧都是常量时，lhs 先落地，rhs 按上表处理。
+常量除数按以下顺序选择。无符号运算把 `Imm(i32)` 重解释为 `u32`，有符号运算取除数的无符号幅值 `d`。
+
+1. `d == 1` 时，商复制被除数或按除数符号取负，余数为零。`i32::MIN` 除以 `-1` 或对它取模属于 UB，直接生成取负或零。
+2. `d == 2^k` 时，无符号商为逻辑右移 `k`，无符号余数为 `x & (d - 1)`。有符号商为 `(x + bias) >> k`（算术右移），负 `x` 的 `bias` 是 `d - 1`，其余是零。实现从 `srai x, 31` 取得符号掩码，再逻辑右移 `32 - k`。
+3. 其余除数按 [Granlund–Montgomery 定理 4.2、5.1](https://gmplib.org/~tege/divcnst-pldi94.pdf) 搜索 `m = floor(scale / d) + 1`，其中 `scale = 2^(bits + shift)`，满足 `m * d - scale <= 2^shift`。`bits` 为无符号 32、有符号 31。无符号商用 `mulhu` 和逻辑右移，33 位乘数通过 `high + ((x - high) >> 1)` 处理超出的最高位。有符号商用 `mulh` 和算术右移，乘数截成 `i32` 后为负时先补回 `x`，最后给负被除数的商加 1。
+
+有符号负除数对商取负，余数仍用按幅值计算的 `x - q * d`。`d` 为 2 的幂时用左移计算 `q * d`。常量零沿普通除法或取模发射路径处理。
 
 **`Unary`**：
 

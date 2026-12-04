@@ -118,6 +118,8 @@ pub enum AluOp {
     Slt,  //<
     Sltu, //无符号<
     Mul,  //'*' 
+    Mulh, //有符号乘积高 32 位
+    Mulhu, //无符号乘积高 32 位
     Div,  //'/'
     Divu, //无符号'/'
     Rem,  //'%'
