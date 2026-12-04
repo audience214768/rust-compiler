@@ -11,6 +11,10 @@
 __pycache__/
 
 # Local files
+.DS_Store
+/docs/
+/crates/rx/
+/tests/custom/test.rs
 dev/
 *.local.*
 

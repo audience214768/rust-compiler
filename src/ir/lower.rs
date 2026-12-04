@@ -985,7 +985,10 @@ impl<'a> LowerCtx<'a> {
         span: Span,
     ) -> Option<ValueId> {
         let block = self.cur(span);
-        self.helpers.call(self.module, block, builtin, &args, dst, span)
+        let func = self.cur_func.unwrap();
+        let (next, value) = self.helpers.call(self.module, func, block, builtin, &args, dst, span);
+        self.goto(next);
+        value
     }
 
     fn lower_method(&mut self, expr_id: ExprId, dst: Option<ValueId>) -> Option<ValueId> {

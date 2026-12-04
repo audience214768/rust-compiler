@@ -28,20 +28,14 @@ xmake -y -P vendor/REIMU
 
 在更新 REIMU 子模块后需重复执行上述命令。
 
-如果你想要运行默认的 `rustc` 测试，请先安装 `rustup`，然后运行
-```sh
-rustup target add riscv32im-unknown-none-elf
-```
-
-IR 测试还需要 **Clang 22**。
+使用 `cargo build --locked` 构建 Rust 编译器。IR 测试还需要 **Clang 22**。
 
 ## 概述
 
 在本门课程中，你可以使用**任意语言**来实现你的编译器。如果你的实现语言较为冷门，请联系助教以便我们在 Online Judge（评测机）上提供支持。因此，我们在此提供的模板是**与实现语言无关的（language-agnostic）**。仓库中包含：
 
 - `tests/` 目录下的测试用例。官方测试用例位于 `tests/official`（作为 Git 子模块引入）。你可以在 `tests/custom` 下添加自己的测试用例。
-- 测试运行器（Test runner）。`Makefile` 会调用在 `config.mk` 中配置的编译器来运行测试用例。默认情况下，它使用系统安装的 rustc（目标架构为 `riscv32im-unknown-none-elf`），并在 REIMU 中执行生成的汇编代码。**请将 `config.mk` 中的编译器命令替换为你自己的编译器命令**，以此为你的编译器配置测试。详见[运行测试](#运行测试)。
-    - 一些辅助文件（如 `crates/rx` 中的参考编译器辅助代码）用于帮助默认的 rustc 输出适合 REIMU 的汇编文件。其中 `src/entry.rs` 针对每个测试用例单独编译，提供裸机程序入口点以及 `Box`/`Vec` 导入；库通过 REIMU 的 libc 实现了整数 I/O，并在 `src/runtime.rs` 中为裸机 RV32 目标提供内存分配与 panic 处理。默认的 IR 和 codegen 命令分别请求生成 LLVM IR 或汇编，同时生成静态库，以便 rustc 进行全程序 LTO（链接时优化）并将运行时包含在生成的程序中。额外的 `{output}.a` 属于构建产物。Codegen 通过 `scripts/strip_asm_debug.py` 去除 REIMU 无法汇编的调试元数据；IR 运行器先用 Clang 编译 `.ll`，再移除同类元数据。两种路径中的 `RUN` 都接收汇编形式的 `{output}`。当你将编译器命令替换为你自己的编译器时，这些辅助文件均可移除。
+- `src/` 下的编译器和测试运行器。`Makefile` 按 `config.mk` 构建编译器、检查源程序、生成 LLVM IR 或 RV32IM 汇编，并在 REIMU 中运行。生成的汇编包含 Rx 运行时。详见[运行测试](#运行测试)。
 - `vendor/REIMU` 下的 REIMU，为 Git 子模块。`config.mk` 中的 `RUN` 命令会调用它；测试运行器本身并不依赖特定的模拟器。
 - `grammar/` 目录下的 Rx 语言 G4 文法。你可以使用它来为编译器生成词法分析器和语法分析器。
 

@@ -139,13 +139,14 @@ impl Helpers {
     pub fn call(
         &mut self,
         module: &mut Module,
+        caller: FuncId,
         block: BlockId,
         builtin: Builtin,
         args: &[ValueId],
         dst: Option<ValueId>,
         span: Span,
-    ) -> Option<ValueId> {
-        match builtin {
+    ) -> (BlockId, Option<ValueId>) {
+        let value = match builtin {
             Builtin::GetI32 => {
                 let func = self.runtime_fn(module, RuntimeSym::GetI32, span);
                 Some(module.emit_value(
@@ -255,7 +256,7 @@ impl Helpers {
             },
             Builtin::Clone(ty_id) => {
                 if module.tys.size_of(ty_id) == 0 {
-                    return None;
+                    return (block, None);
                 }
                 match module.tys.kind_of(ty_id) {
                     TyKind::Boxed(inner) => {
@@ -348,13 +349,22 @@ impl Helpers {
                 Some(cmp)
             }
             Builtin::VecPush(ty_id) => {
+                if module.tys.size_of(vec_elem(&module.tys, ty_id)) == 0 {
+                    // 零大小元素的堆操作属于 UB。
+                    return (block, None);
+                }
                 let func = self.ensure(module, HelperKind::VecPush, ty_id, span);
-                module.emit_void(
-                    block,
-                    InstKind::Call { callee: func, args: args.to_vec() },
-                    span,
-                );
-                None
+                let push = VecPush::new(module, block, ty_id, args[0], span);
+                let full = push.is_full(module, block, span);
+                let append = module.begin_block(caller, span);
+                let grow = module.begin_block(caller, span);
+                let next = module.begin_block(caller, span);
+                module.finish_block(block, Terminator::CondBr { cond: full, then_branch: grow, else_branch: append });
+                push.append(module, append, args[1], span);
+                module.finish_block(append, Terminator::Br(next));
+                module.emit_void(grow, InstKind::Call { callee: func, args: args.to_vec() }, span);
+                module.finish_block(grow, Terminator::Br(next));
+                return (next, None);
             }
             Builtin::VecRemove(ty_id) => {
                 let elem = vec_elem(&module.tys, ty_id);
@@ -387,7 +397,8 @@ impl Helpers {
                     ))
                 }
             }
-        }
+        };
+        (block, value)
     }
 }
 
@@ -448,62 +459,79 @@ fn i32_const(module: &mut Module, value: i32) -> ValueId {
     module.push_value(ValueKind::Const(cid), IrTy::I32)
 }
 
+/// `push` 在容量检查前取得的头部地址和字段值，供直接追加或扩容使用。
+struct VecPush {
+    elem: TyId,
+    data_addr: ValueId,
+    len_addr: ValueId,
+    cap_addr: ValueId,
+    len: ValueId,
+    cap: ValueId,
+}
+
+impl VecPush {
+    fn new(module: &mut Module, block: BlockId, vec_ty: TyId, vec: ValueId, span: Span) -> Self {
+        let elem = vec_elem(&module.tys, vec_ty);
+        let usize_ty = module.tys.intern(TyKind::Usize);
+        let mut field_addr = |field, ty| module.emit_value(
+            block,
+            InstKind::Gep { pointee: vec_ty, base: vec, steps: vec![GepIndex::Const(0), GepIndex::Const(field)] },
+            IrTy::Ptr(ty),
+            span,
+        );
+        let data_addr = field_addr(0, elem);
+        let len_addr = field_addr(1, usize_ty);
+        let cap_addr = field_addr(2, usize_ty);
+        let len = module.emit_value(block, InstKind::Load(len_addr), IrTy::I32, span);
+        let cap = module.emit_value(block, InstKind::Load(cap_addr), IrTy::I32, span);
+        Self { elem, data_addr, len_addr, cap_addr, len, cap }
+    }
+
+    fn is_full(&self, module: &mut Module, block: BlockId, span: Span) -> ValueId {
+        module.emit_value(block, InstKind::Cmp { lhs: self.len, rhs: self.cap, op: CmpOp::Eq }, IrTy::I1, span)
+    }
+
+    fn append(&self, module: &mut Module, block: BlockId, value: ValueId, span: Span) {
+        let elem = self.elem;
+        let data = module.emit_value(block, InstKind::Load(self.data_addr), IrTy::Ptr(elem), span);
+        let slot = module.emit_value(
+            block,
+            InstKind::Gep { pointee: elem, base: data, steps: vec![GepIndex::Value(self.len)] },
+            IrTy::Ptr(elem),
+            span,
+        );
+        let store = if is_aggregate(&module.tys, elem) {
+            InstKind::Memcpy { dst: slot, src: value, len: MemLen::Const(module.tys.size_of(elem)) }
+        } else {
+            InstKind::Store { ptr: slot, value }
+        };
+        module.emit_void(block, store, span);
+        let one = i32_const(module, 1);
+        let new_len = module.emit_value(
+            block,
+            InstKind::Binary { lhs: self.len, rhs: one, op: BinOp::Add },
+            IrTy::I32,
+            span,
+        );
+        module.emit_void(block, InstKind::Store { ptr: self.len_addr, value: new_len }, span);
+    }
+}
+
 /// `push`：`len == cap` 时扩容到 `cap * 2`（空表从 1 开始），再把元素放到 `data[len]`。
 fn build_push(helpers: &mut Helpers, module: &mut Module, job: Job) {
-    let vec_ty = job.ty;
-    let elem = vec_elem(&module.tys, vec_ty);
-    let elem_size = module.tys.size_of(elem);
-    let elem_align = module.tys.align_of(elem);
-    let usize_ty = module.tys.intern(TyKind::Usize);
     let mut builder = FnBuilder::new(module, job.func);
     let vec = builder.param(module, 0);
     let value = builder.param(module, 1);
-
-
-    let data_addr = builder.emit_value(
-        module,
-        InstKind::Gep {
-            pointee: vec_ty,
-            base: vec,
-            steps: vec![GepIndex::Const(0), GepIndex::Const(0)],
-        },
-        IrTy::Ptr(elem),
-        job.span,
-    );
-    let len_addr = builder.emit_value(
-        module,
-        InstKind::Gep {
-            pointee: vec_ty,
-            base: vec,
-            steps: vec![GepIndex::Const(0), GepIndex::Const(1)],
-        },
-        IrTy::Ptr(usize_ty),
-        job.span,
-    );
-    let cap_addr = builder.emit_value(
-        module,
-        InstKind::Gep {
-            pointee: vec_ty,
-            base: vec,
-            steps: vec![GepIndex::Const(0), GepIndex::Const(2)],
-        },
-        IrTy::Ptr(usize_ty),
-        job.span,
-    );
-    let len = builder.emit_value(module, InstKind::Load(len_addr), IrTy::I32, job.span);
-    let cap = builder.emit_value(module, InstKind::Load(cap_addr), IrTy::I32, job.span);
+    let push = VecPush::new(module, builder.cur, job.ty, vec, job.span);
+    let VecPush { elem, data_addr, cap_addr, len, cap, .. } = push;
+    let elem_size = module.tys.size_of(elem);
+    let elem_align = module.tys.align_of(elem);
     let zero = i32_const(module, 0);
-    let one = i32_const(module, 1);
     let two = i32_const(module, 2);
     let size = i32_const(module, elem_size as i32);
     let align = i32_const(module, elem_align as i32);
 
-    let full = builder.emit_value(
-        module,
-        InstKind::Cmp { lhs: len, rhs: cap, op: CmpOp::Eq },
-        IrTy::I1,
-        job.span,
-    );
+    let full = push.is_full(module, builder.cur, job.span);
     let grow = builder.new_block(module, job.span);
     let append = builder.new_block(module, job.span);
     builder.seal(
@@ -578,31 +606,7 @@ fn build_push(helpers: &mut Helpers, module: &mut Module, job: Job) {
     builder.seal(module, Terminator::Br(append));
 
     builder.goto(append);
-    let data = builder.emit_value(module, InstKind::Load(data_addr), IrTy::Ptr(elem), job.span);
-    let slot = builder.emit_value(
-        module,
-        InstKind::Gep { pointee: elem, base: data, steps: vec![GepIndex::Value(len)] },
-        IrTy::Ptr(elem),
-        job.span,
-    );
-    if elem_size > 0 {
-        if is_aggregate(&module.tys, elem) {
-            builder.emit_void(
-                module,
-                InstKind::Memcpy { dst: slot, src: value, len: MemLen::Const(elem_size) },
-                job.span,
-            );
-        } else {
-            builder.emit_void(module, InstKind::Store { ptr: slot, value }, job.span);
-        }
-    }
-    let new_len = builder.emit_value(
-        module,
-        InstKind::Binary { lhs: len, rhs: one, op: BinOp::Add },
-        IrTy::I32,
-        job.span,
-    );
-    builder.emit_void(module, InstKind::Store { ptr: len_addr, value: new_len }, job.span);
+    push.append(module, append, value, job.span);
     builder.seal(module, Terminator::Ret(None));
 }
 
@@ -1473,6 +1477,57 @@ mod tests {
 
     fn span() -> Span {
         Span { start: 0, end: 0 }
+    }
+
+    #[test]
+    fn push_fast_paths_rejoin_between_calls_and_before_the_return() {
+        let module = lower(
+            "fn f() -> usize { let mut v = Vec::<i32>::new(); v.push(7); \
+             Vec::<i32>::push(&mut v, 8); let len = v.len(); len } fn main() {}",
+        );
+        let func = module.funcs.iter().position(|f| f.name == "@__rx.f").unwrap();
+        let entry = module.funcs[func].blocks[0];
+        let mut block = entry;
+
+        let allocas = module.blocks[entry.0].insts.iter().filter(|inst| {
+            matches!(module.insts[inst.0].kind, InstKind::Alloca(_))
+        }).count();
+        assert_eq!(allocas, 2);
+        for expected in [7, 8] {
+            let Terminator::CondBr { then_branch: grow, else_branch: fast, .. } = module.blocks[block.0].terminator
+                else { panic!("push 应当按容量分支") };
+            let [call] = module.blocks[grow.0].insts[..] else { panic!("满容量边应调用 helper") };
+            let InstKind::Call { callee, .. } = module.insts[call.0].kind else { unreachable!() };
+            assert_eq!(module.funcs[callee.0].name, "@__rx.__h.vec.push.i32");
+            let fast_insts = module.blocks[fast.0].insts.iter().map(|inst| &module.insts[inst.0].kind);
+            assert_eq!(fast_insts.clone().filter(|inst| matches!(inst, InstKind::Store { .. })).count(), 2);
+            assert!(fast_insts.clone().filter_map(|inst| match inst {
+                InstKind::Store { value, .. } => Some(value),
+                _ => None,
+            }).any(|value| match module.values[value.0].kind {
+                ValueKind::Const(id) => matches!(module.consts[id.0].kind, ConstKind::Int(n) if n == expected),
+                _ => false,
+            }));
+            assert!(!fast_insts.clone().any(|inst| matches!(inst, InstKind::Call { .. })));
+            let Terminator::Br(next) = module.blocks[fast.0].terminator else { unreachable!() };
+            assert!(matches!(module.blocks[grow.0].terminator, Terminator::Br(target) if target == next));
+            block = next;
+        }
+        assert!(matches!(module.blocks[block.0].terminator, Terminator::Ret(Some(_))));
+    }
+
+    #[test]
+    fn push_fast_path_copies_aggregate_elements() {
+        let module = lower(
+            "struct Item { x: i32, y: i32 } fn main() { let mut v = Vec::<Item>::new(); \
+             v.push(Item { x: 1, y: 2 }); }",
+        );
+        let entry = module.funcs.iter().find(|f| f.name == "@__rx.main").unwrap().blocks[0];
+        let Terminator::CondBr { else_branch: fast, .. } = module.blocks[entry.0].terminator
+            else { panic!("push 应当按容量分支") };
+        assert!(module.blocks[fast.0].insts.iter().any(|inst| {
+            matches!(module.insts[inst.0].kind, InstKind::Memcpy { len: MemLen::Const(8), .. })
+        }));
     }
 
     /// 壳先入 map、body 后生成：递归类型的第二次 `ensure` 必须拿到同一个 `FuncId`。

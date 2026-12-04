@@ -28,20 +28,14 @@ xmake -y -P vendor/REIMU
 
 Rerun these commands after updating the REIMU submodule.
 
-If you want to run default `rustc` test, install `rustup`, and run
-```sh
-rustup target add riscv32im-unknown-none-elf
-```
-
-IR tests also require **Clang 22**.
+Build the Rust compiler with `cargo build --locked`. IR tests also require **Clang 22**.
 
 ## Overview
 
 In this course you can use **any language** to implement your compiler. Contact the TA if your language is not mainstream so that we can provide support for it on the Online Judge. For this reason, the template we provide here is **language-agnostic**. You will find:
 
 - Testcases under `tests/`. Official testcases reside under `tests/official` and is a git submodule. You may add your own testcases under `tests/custom`.
-- A test runner. The `Makefile` runs testcases using the compiler configured in `config.mk`. By default it uses your system rustc with the `riscv32im-unknown-none-elf` target and executes generated assembly in REIMU. **Replace the compiler commands in `config.mk` with your own compiler commands** to set up testing for your compiler. See [Running tests](#running-tests) for details.
-    - Some auxiliary files (such as the reference compiler helper code in `crates/rx`) help the default rustc produce assembly suitable for REIMU. Its `src/entry.rs` is compiled separately for each testcase and supplies the bare-metal entry point and `Box`/`Vec` imports. The library implements integer I/O through REIMU's libc, plus allocation and panic handling for bare-metal RV32 targets in `src/runtime.rs`. The reference IR and codegen commands request LLVM IR or assembly together with a static library so rustc performs whole-program LTO and includes the runtime in the generated program. The extra `{output}.a` is a build artifact. Codegen strips debug metadata with `scripts/strip_asm_debug.py`; the IR runner lowers `.ll` with Clang and strips the same unsupported metadata. In both paths, `RUN` receives assembly as `{output}`. These helpers can be removed when you replace the Rust compiler commands.
+- The compiler in `src/` and its test runner. `Makefile` uses `config.mk` to build the compiler, check source programs, emit LLVM IR or RV32IM assembly, and execute the result in REIMU. The generated assembly includes the Rx runtime. See [Running tests](#running-tests) for details.
 - REIMU under `vendor/REIMU`, pinned as a git submodule. The `RUN` command in `config.mk` invokes it; the test runner does not depend on a particular simulator.
 - G4 grammar for Rx under `grammar/`. You may use it to generate the lexer and parser for your compiler.
 

@@ -143,7 +143,7 @@ impl Terminator {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub enum GepIndex {
     Const(i32),
     Value(ValueId),

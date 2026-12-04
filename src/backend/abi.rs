@@ -34,14 +34,14 @@ pub const SPILL_DEF_REG: PReg = PReg(7);
 /// 完整的 26 色列表，开头三个是 spill 收尾预留的 `t0/t1/t2`。
 pub const ALLOCATABLE: [PReg; 26] = [
     SPILL_USE_REGS[0], SPILL_USE_REGS[1], SPILL_DEF_REG,
-    PReg(8), PReg(9),
     PReg(10), PReg(11), PReg(12), PReg(13), PReg(14), PReg(15), PReg(16), PReg(17),
+    PReg(28), PReg(29), PReg(30),
+    PReg(8), PReg(9),
     PReg(18), PReg(19), PReg(20), PReg(21), PReg(22), PReg(23),
     PReg(24), PReg(25), PReg(26), PReg(27),
-    PReg(28), PReg(29), PReg(30),
 ];
 
-/// 预留 `t0/t1/t2` 后的 23 色列表。
+/// 预留 `t0/t1/t2` 后，按 `a0-a7`、`t3-t5`、`s0-s11` 依次尝试着色。
 pub const ALLOCATABLE_WITH_SPILL: &[PReg] = ALLOCATABLE.split_at(SPILL_USE_REGS.len() + 1).1;
 
 const NAMES: [&str; 32] = [
