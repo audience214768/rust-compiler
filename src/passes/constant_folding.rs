@@ -1,13 +1,14 @@
 use crate::ir::{
-    Const, ConstId, ConstKind, FuncId, InstKind, IrTy, Module,
+    ConstKind, FuncId, InstKind, IrTy, Module,
     ValueKind, BinOp, CmpOp, UnOp, Terminator
 };
 
 use super::cfg::prune_unreachable_and_repair_phis;
 
 fn fold_int(module: &mut Module) {
-    for block in module.blocks.iter() {
-        for inst_id in block.insts.iter() {
+    for block in 0..module.blocks.len() {
+        for index in 0..module.blocks[block].insts.len() {
+            let inst_id = module.blocks[block].insts[index];
             let result = module.insts[inst_id.0].result;
             let mut fold = false;
             match &module.insts[inst_id.0].kind {
@@ -71,18 +72,13 @@ fn fold_int(module: &mut Module) {
                             }
                         };
                         let Some(result_num) = result_num else { continue; };
-                        let result = result.unwrap();
-                        let ty = module.values[result.0].ty;
-                        let const_id = ConstId(module.consts.len());
-                        module.consts.push(Const { kind: ConstKind::Int(result_num), ty });
-                        module.values[result.0].kind = ValueKind::Const(const_id);
+                        module.set_const(result.unwrap(), ConstKind::Int(result_num));
                         fold = true;
                     }
                 }
                 InstKind::Cmp { lhs, rhs, op } => {
                     if let ValueKind::Const(lhs_id) = module.values[lhs.0].kind && let ValueKind::Const(rhs_id) = module.values[rhs.0].kind {
                         fold = true;
-                        module.values[result.unwrap().0].kind = ValueKind::Const(ConstId(module.consts.len()));
                         let lhs = match module.consts[lhs_id.0].kind {
                             ConstKind::Int(num) => {
                                 num
@@ -131,14 +127,12 @@ fn fold_int(module: &mut Module) {
                                 (lhs as u32) < rhs as u32
                             },
                         };
-                        let ty = module.values[result.unwrap().0].ty;
-                        module.consts.push(Const { kind: ConstKind::Int(result_num as i32), ty });
+                        module.set_const(result.unwrap(), ConstKind::Int(result_num as i32));
                     }
                 }
                 InstKind::Unary { op, value } => {
                     if let ValueKind::Const(const_id) = module.values[value.0].kind {
                         fold = true;
-                        module.values[result.unwrap().0].kind = ValueKind::Const(ConstId(module.consts.len()));
                         let value = match module.consts[const_id.0].kind {
                             ConstKind::Int(num) => {
                                 num
@@ -165,14 +159,12 @@ fn fold_int(module: &mut Module) {
                                 }
                             }
                         };
-                        let ty = module.values[result.unwrap().0].ty;
-                        module.consts.push(Const { kind: ConstKind::Int(result_num), ty });
+                        module.set_const(result.unwrap(), ConstKind::Int(result_num));
                     }
                 }
                 InstKind::Zext { value } => {
                     if let ValueKind::Const(const_id) = module.values[value.0].kind {
                         fold = true;
-                        module.values[result.unwrap().0].kind = ValueKind::Const(ConstId(module.consts.len()));
                         let value = match module.consts[const_id.0].kind {
                             ConstKind::Int(num) => {
                                 num
@@ -181,14 +173,13 @@ fn fold_int(module: &mut Module) {
                                 unreachable!("it should be int")
                             }
                         };
-                        module.consts.push(Const { kind: ConstKind::Int(value), ty: IrTy::I32 });
+                        module.set_const(result.unwrap(), ConstKind::Int(value));
                     }
                 }
                 _ => {}
             }
             if fold {
-                module.insts[inst_id.0].kind = InstKind::Nop;
-                module.insts[inst_id.0].result = None;
+                module.insts[inst_id.0].make_nop();
             }
         }
     }
@@ -196,14 +187,14 @@ fn fold_int(module: &mut Module) {
 
 fn fold_condbr(module: &mut Module, func_id: FuncId) -> bool {
     let mut changed = false;
-    for &block_id in &module.funcs[func_id.0].blocks {
-        let block = &mut module.blocks[block_id.0];
-        if let Terminator::CondBr { cond, then_branch, else_branch } = block.terminator
+    for index in 0..module.funcs[func_id.0].blocks.len() {
+        let block_id = module.funcs[func_id.0].blocks[index];
+        if let Terminator::CondBr { cond, then_branch, else_branch } = module.blocks[block_id.0].terminator
             && let ValueKind::Const(const_id) = module.values[cond.0].kind
             && let ConstKind::Int(num) = module.consts[const_id.0].kind
         {
             let target = if num == 1 { then_branch } else { else_branch };
-            block.terminator = Terminator::Br(target);
+            module.finish_block(block_id, Terminator::Br(target));
             changed = true;
         }
     }

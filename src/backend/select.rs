@@ -871,7 +871,7 @@ mod tests {
         for count in [0, 1, 8, 12] {
             let params = (0..count).map(|i| format!("x{i}: i32")).collect::<Vec<_>>().join(", ");
             let args = (0..count).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
-            let module = lower(&format!("fn f({params}) {{}} fn main() {{ f({args}); }}"));
+            let module = lower(&format!("fn f({params}) {{ println_i32(0); }} fn main() {{ f({args}); }}"));
             let func = function(&module, function_id(&module, "@__rx.main"));
             let calls: Vec<_> = func.blocks.iter().flat_map(|b| &b.insts).filter_map(|op| {
                 if let MOp::Call { callee, reg_args } = op {

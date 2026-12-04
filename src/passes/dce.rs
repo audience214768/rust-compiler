@@ -36,9 +36,7 @@ pub fn run(module: &mut Module) {
     for &block_id in module.funcs.iter().flat_map(|func| &func.blocks) {
         for &inst_id in &module.blocks[block_id.0].insts {
             if dead_inst[inst_id.0] {
-                let inst = &mut module.insts[inst_id.0];
-                inst.kind = InstKind::Nop;
-                inst.result = None;
+                module.insts[inst_id.0].make_nop();
             }
         }
     }

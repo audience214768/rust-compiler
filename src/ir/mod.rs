@@ -134,7 +134,7 @@ impl Terminator {
     }
 
     /// 改写第 `index` 个值操作数；编号与 `operands()` 同序。
-    pub fn set_operand(&mut self, index: u32, value: ValueId) {
+    pub fn set_operand(&mut self, index: usize, value: ValueId) {
         match self {
             Terminator::Ret(Some(v)) if index == 0 => *v = value,
             Terminator::CondBr { cond, .. } if index == 0 => *cond = value,
@@ -143,11 +143,13 @@ impl Terminator {
     }
 }
 
+#[derive(Copy, Clone)]
 pub enum GepIndex {
     Const(i32),
     Value(ValueId),
 }
 
+#[derive(Copy, Clone)]
 pub enum BinOp {
     Add, Sub, Mul,
     SDiv, UDiv, SRem, URem,
@@ -155,21 +157,26 @@ pub enum BinOp {
     Shl, LShr, Ashr,
 }
 
+#[derive(Copy, Clone)]
 pub enum UnOp {
     Neg, Not
 }
 
+#[derive(Copy, Clone)]
 pub enum CmpOp {
     Eq, Ne,
     Slt, Sle, Sgt, Sge,
     Ult, Ule, Ugt, Uge,
 }
 
+#[derive(Copy, Clone)]
 pub enum MemLen {
     Const(u32),
     Value(ValueId),
 }
 
+/// 克隆指令内容时，操作数仍保留原来的 ID。
+#[derive(Clone)]
 pub enum InstKind {
     Phi {
         incomings: Vec<(ValueId, BlockId)>
@@ -244,7 +251,7 @@ impl InstKind {
     }
 
     /// 改写第 `index` 个值操作数；编号与 `operands()` 同序。
-    pub fn set_operand(&mut self, index: u32, value: ValueId) {
+    pub fn set_operand(&mut self, index: usize, value: ValueId) {
         match self {
             InstKind::Phi { incomings } => incomings[index as usize].0 = value,
             InstKind::Binary { lhs, rhs, .. } | InstKind::Cmp { lhs, rhs, .. } => {
@@ -297,6 +304,13 @@ pub struct Instruction {
     pub kind: InstKind,
     pub result: Option<ValueId>,
     pub span: Span,
+}
+
+impl Instruction {
+    pub(crate) fn make_nop(&mut self) {
+        self.kind = InstKind::Nop;
+        self.result = None;
+    }
 }
 
 pub struct BasicBlock {
@@ -362,7 +376,7 @@ impl Module {
             _ => {}
         }
     }
-    fn begin_block(&mut self, func_id: FuncId, span: Span) -> BlockId {
+    pub fn begin_block(&mut self, func_id: FuncId, span: Span) -> BlockId {
         self.blocks.push(BasicBlock { 
             insts: Vec::new(), 
             terminator: Terminator::Unreachable, 
@@ -371,9 +385,31 @@ impl Module {
         self.funcs[func_id.0].blocks.push(BlockId(self.blocks.len() - 1));
         BlockId(self.blocks.len() - 1)
     }
-    fn finish_block(&mut self, block_id: BlockId, terminator: Terminator) {
+    pub fn finish_block(&mut self, block_id: BlockId, terminator: Terminator) {
         self.blocks[block_id.0].terminator = terminator;
     }
+
+    pub(crate) fn remap_operands(&mut self, func_id: FuncId, mut map: impl FnMut(ValueId) -> ValueId) {
+        for &block_id in &self.funcs[func_id.0].blocks {
+            let block = &mut self.blocks[block_id.0];
+            for &inst_id in &block.insts {
+                let kind = &mut self.insts[inst_id.0].kind;
+                for (index, operand) in kind.operands().into_iter().enumerate() {
+                    let value = map(operand);
+                    if value != operand {
+                        kind.set_operand(index, value);
+                    }
+                }
+            }
+            for (index, operand) in block.terminator.operands().into_iter().enumerate() {
+                let value = map(operand);
+                if value != operand {
+                    block.terminator.set_operand(index, value);
+                }
+            }
+        }
+    }
+
     fn push_const(&mut self, kind: ConstKind, ty: IrTy) -> ConstId {
         if let IrTy::Aggregate(t) = ty {
             self.note_ty(t);
@@ -389,29 +425,41 @@ impl Module {
         self.values.push(Value { kind, ty });
         ValueId(self.values.len() - 1)
     }
-    fn emit_void(&mut self, block_id: BlockId, inst: InstKind, span: Span) {
-        self.insts.push(Instruction { 
-            kind: inst, 
-            result: None, 
-            span,
-        });
-        self.blocks[block_id.0].insts.push(InstId(self.insts.len() - 1));
-    }
-    fn emit_value(&mut self, block_id: BlockId, inst: InstKind, result_ty: IrTy, span: Span) -> ValueId {
-        debug_assert!(result_ty != IrTy::Void, "没有结果的指令走 emit_void");
+    /// 登记指令，由调用方决定插入哪个块及其位置。已有结果时更新它的定义。
+    pub(crate) fn push_inst(&mut self, inst: InstKind, result: Option<ValueId>, span: Span) -> InstId {
         match &inst {
             InstKind::Alloca(t) => self.note_ty(*t),
             InstKind::Gep { pointee, .. } => self.note_ty(*pointee),
             _ => {}
         }
-        let result = Some(self.push_value(ValueKind::Inst(InstId(self.insts.len())), result_ty));
-        self.insts.push(Instruction { 
-            kind: inst, 
-            result, 
-            span,
-        });
-        self.blocks[block_id.0].insts.push(InstId(self.insts.len() - 1));
-        result.unwrap()
+        let inst_id = InstId(self.insts.len());
+        if let Some(result) = result {
+            self.values[result.0].kind = ValueKind::Inst(inst_id);
+        }
+        self.insts.push(Instruction { kind: inst, result, span });
+        inst_id
+    }
+    pub(crate) fn push_value_inst(&mut self, inst: InstKind, result_ty: IrTy, span: Span) -> (InstId, ValueId) {
+        debug_assert!(result_ty != IrTy::Void, "没有结果的指令走 emit_void");
+        let inst_id = self.push_inst(inst, None, span);
+        let result = self.push_value(ValueKind::Inst(inst_id), result_ty);
+        self.insts[inst_id.0].result = Some(result);
+        (inst_id, result)
+    }
+    fn emit_void(&mut self, block_id: BlockId, inst: InstKind, span: Span) {
+        let inst_id = self.push_inst(inst, None, span);
+        self.blocks[block_id.0].insts.push(inst_id);
+    }
+    fn emit_value(&mut self, block_id: BlockId, inst: InstKind, result_ty: IrTy, span: Span) -> ValueId {
+        let (inst_id, result) = self.push_value_inst(inst, result_ty, span);
+        self.blocks[block_id.0].insts.push(inst_id);
+        result
+    }
+    pub(crate) fn prepend_phi(&mut self, block_id: BlockId, ty: IrTy) -> (InstId, ValueId) {
+        let span = self.blocks[block_id.0].span;
+        let (inst_id, result) = self.push_value_inst(InstKind::Phi { incomings: Vec::new() }, ty, span);
+        self.blocks[block_id.0].insts.insert(0, inst_id);
+        (inst_id, result)
     }
     fn param(&self, func_id: FuncId, index: usize) -> ValueId {
         self.funcs[func_id.0].params[index]
@@ -506,15 +554,21 @@ impl Module {
         self.start_function(name, ret, None, params, Linkage::External, var_args, span, false)
     }
 
-    fn const_int(&mut self, value: i32, ty: IrTy) -> ValueId {
-        let cid = self.push_const(ConstKind::Int(value), ty);
+    pub(crate) fn const_value(&mut self, kind: ConstKind, ty: IrTy) -> ValueId {
+        let cid = self.push_const(kind, ty);
         self.push_value(ValueKind::Const(cid), ty)
+    }
+    pub(crate) fn set_const(&mut self, value: ValueId, kind: ConstKind) {
+        let cid = self.push_const(kind, self.values[value.0].ty);
+        self.values[value.0].kind = ValueKind::Const(cid);
+    }
+    fn const_int(&mut self, value: i32, ty: IrTy) -> ValueId {
+        self.const_value(ConstKind::Int(value), ty)
     }
 
     fn const_null(&mut self, ty: IrTy) -> ValueId {
         debug_assert!(matches!(ty, IrTy::Ptr(_)), "Null 只能挂指针");
-        let cid = self.push_const(ConstKind::Null, ty);
-        self.push_value(ValueKind::Const(cid), ty)
+        self.const_value(ConstKind::Null, ty)
     }
 
     /// 建一个私有字节串全局，并返回它作为操作数的值（裸 `ptr`）。
@@ -548,7 +602,7 @@ mod tests {
         };
         assert_eq!(kind.operands(), expect(0));
         for k in 0..operands.len() {
-            kind.set_operand(k as u32, ValueId(100 + k));
+            kind.set_operand(k, ValueId(100 + k));
         }
         assert_eq!(kind.operands(), expect(100));
     }

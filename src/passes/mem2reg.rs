@@ -1,7 +1,4 @@
-use crate::ir::{
-    Const, ConstId, ConstKind, FuncId, InstId, InstKind, Instruction, IrTy, Module, Value, ValueId,
-    ValueKind,
-};
+use crate::ir::{ConstKind, FuncId, InstId, InstKind, IrTy, Module, ValueId, ValueKind};
 use crate::sema::tables::TyId;
 
 use super::cfg::Cfg;
@@ -16,7 +13,7 @@ pub enum Site {
 #[derive(Copy, Clone, Debug)]
 pub struct Use {
     pub site: Site,
-    pub operand: u32,
+    pub operand: usize,
 }
 
 pub type UseMap = Vec<Vec<Use>>;
@@ -55,8 +52,7 @@ pub fn run(module: &mut Module, func_id: FuncId) {
             ValueKind::Inst(inst) => *inst,
             _ => unreachable!("alloca 的值由指令定义"),
         };
-        module.insts[inst.0].kind = InstKind::Nop;
-        module.insts[inst.0].result = None;
+        module.insts[inst.0].make_nop();
     }
 }
 
@@ -67,12 +63,12 @@ fn build_uses(module: &Module, cfg: &Cfg) -> UseMap {
             for (index, &value_id) in module.insts[inst_id.0].kind.operands().iter().enumerate() {
                 uses[value_id.0].push(Use {
                     site: Site::Inst { block, inst_id: *inst_id },
-                    operand: index as u32,
+                    operand: index,
                 });
             }
         }
         for (index, &value_id) in module.blocks[block_id.0].terminator.operands().iter().enumerate() {
-            uses[value_id.0].push(Use { site: Site::Term(block), operand: index as u32 });
+            uses[value_id.0].push(Use { site: Site::Term(block), operand: index });
         }
     }
     uses
@@ -137,18 +133,7 @@ fn place_phis(
                     continue;
                 }
                 has_phi[df_block] = true;
-                let inst = InstId(module.insts.len());
-                let result = ValueId(module.values.len());
-                module.values.push(Value {
-                    kind: ValueKind::Inst(inst),
-                    ty: IrTy::of(&module.tys, ty),
-                });
-                module.insts.push(Instruction {
-                    kind: InstKind::Phi { incomings: Vec::new() },
-                    result: Some(result),
-                    span: module.blocks[cfg.blocks[df_block].0].span,
-                });
-                module.blocks[cfg.blocks[df_block].0].insts.insert(0, inst);
+                let (inst, result) = module.prepend_phi(cfg.blocks[df_block], IrTy::of(&module.tys, ty));
                 phis[df_block].push(Phi { alloca, result, inst });
                 worklist.push(df_block);
             }
@@ -187,7 +172,7 @@ fn rename(
                         zero_of(module, ty)
                     }
                 };
-                module.insts[inst_id.0].result = None;
+                module.insts[inst_id.0].make_nop();
                 replace_all_uses(module, cfg, uses, old, value);
             }
             InstKind::Store { ptr, value } if is_promoted(promoted, ptr) => {
@@ -245,9 +230,5 @@ fn zero_of(module: &mut Module, ty: IrTy) -> ValueId {
         IrTy::I1 | IrTy::I32 => ConstKind::Int(0),
         _ => ConstKind::Zero,
     };
-    let const_id = ConstId(module.consts.len());
-    module.consts.push(Const { kind, ty });
-    let value_id = ValueId(module.values.len());
-    module.values.push(Value { kind: ValueKind::Const(const_id), ty });
-    value_id
+    module.const_value(kind, ty)
 }

@@ -65,7 +65,7 @@ fn main() {
             ENTRIES.join(" | ")
         );
         eprintln!("  --emit-ll  跑到中端为止，把 .ll 打到 stdout（`> out.ll` 即得文件）");
-        eprintln!("  --opt      --emit-ll 之前先跑中端优化（目前只有 mem2reg）");
+        eprintln!("  --opt      --emit-ll 之前先跑中端优化");
         eprintln!("  --no-opt   后端路径跳过中端优化（调试用，隔离后端 bug）");
         process::exit(2);
     };

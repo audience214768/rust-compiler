@@ -205,6 +205,50 @@
         "recursive-heap-tree": [494593, 1457428876, 2915060116],
         "scalar-optimization": [43811, 1932005259, 2318405235]
       }
+    },
+    {
+      "stage": "单基本块叶子函数内联",
+      "date": "2026-12-03",
+      "compiler_revision": null,
+      "source_report": "target/tests/run-iuhe3ew3/optimization-cycles.json",
+      "total_cycles": 31271461717,
+      "cycles_by_workload": {
+        "floyd-warshall": [304366, 681914733, 1429743584],
+        "graph-bfs": [846488, 977038576, 1953589808],
+        "integer-mixing": [5161, 84565788, 101479182],
+        "jacobi-stencil": [350873, 1301942717, 2803258253],
+        "knapsack": [842832, 833962716, 1270652766],
+        "large-control-flow": [104624, 51964313, 64954467],
+        "live-state-calls": [259659, 567194491, 851808099],
+        "loop-state-merges": [20190, 180855454, 216968451],
+        "matrix-multiply": [227960, 751889914, 1424833442],
+        "merge-sort": [330381, 1316157944, 2749671165],
+        "prime-sieve": [198239, 1007313010, 2022774181],
+        "recursive-heap-tree": [494593, 1457428876, 2915060116],
+        "scalar-optimization": [43811, 1932005259, 2318405235]
+      }
+    },
+    {
+      "stage": "直接尾递归与 Module 接口复用",
+      "date": "2026-12-03",
+      "compiler_revision": null,
+      "source_report": "target/tests/run-c5lduyuz/optimization-cycles.json",
+      "total_cycles": 31271461717,
+      "cycles_by_workload": {
+        "floyd-warshall": [304366, 681914733, 1429743584],
+        "graph-bfs": [846488, 977038576, 1953589808],
+        "integer-mixing": [5161, 84565788, 101479182],
+        "jacobi-stencil": [350873, 1301942717, 2803258253],
+        "knapsack": [842832, 833962716, 1270652766],
+        "large-control-flow": [104624, 51964313, 64954467],
+        "live-state-calls": [259659, 567194491, 851808099],
+        "loop-state-merges": [20190, 180855454, 216968451],
+        "matrix-multiply": [227960, 751889914, 1424833442],
+        "merge-sort": [330381, 1316157944, 2749671165],
+        "prime-sieve": [198239, 1007313010, 2022774181],
+        "recursive-heap-tree": [494593, 1457428876, 2915060116],
+        "scalar-optimization": [43811, 1932005259, 2318405235]
+      }
     }
   ]
 }
